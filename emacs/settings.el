@@ -241,9 +241,29 @@
 ;; Deletions (dired's D/x included) go to the system trash, not oblivion.
 (setq delete-by-moving-to-trash t)
 
+;; Notebooks open in JupyterLab with the uv project that contains them.
+;; Kill the *jupyter-lab* buffer to stop the server.
+(defun my/jupyter-lab (file)
+  "Open FILE in JupyterLab with the uv project that contains it."
+  (interactive "fNotebook: ")
+  (let* ((file (expand-file-name file))
+         (default-directory (file-name-directory file)))
+    (start-process "jupyter-lab" (generate-new-buffer "*jupyter-lab*")
+                   "uv" "run" "--with" "jupyterlab" "jupyter" "lab" file)))
+
+;; RET sends .ipynb to JupyterLab; use v to see the raw JSON.
+(defun my/dired-find-file-or-jupyter ()
+  "Open notebooks in JupyterLab, other files as usual."
+  (interactive)
+  (let ((file (dired-get-file-for-visit)))
+    (if (string-suffix-p ".ipynb" file)
+        (my/jupyter-lab file)
+      (dired-find-file))))
+
 (use-package dired
   :ensure nil
   :hook (dired-mode . dired-hide-details-mode)
+  :bind (:map dired-mode-map ("RET" . my/dired-find-file-or-jupyter))
   :custom
   ;; Guess target directory when two dired windows are open (copy/move UX)
   (dired-dwim-target t)
