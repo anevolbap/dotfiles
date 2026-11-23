@@ -15,12 +15,20 @@
 # Run daily by work-backup.timer; output goes to journalctl --user -u work-backup.
 set -euo pipefail
 
+# One run at a time: a manual run and the timer must not overlap.
+exec 9>"${XDG_RUNTIME_DIR:-$HOME/tmp}/work-backup.lock"
+flock -n 9 || { echo "work-backup already running, skipping"; exit 0; }
+
+# A service account in its own gcloud config, so the timer never hits the
+# user login's reauthentication prompt.
+export CLOUDSDK_CONFIG="$HOME/.config/gcloud-backup"
+
 conf="${XDG_CONFIG_HOME:-$HOME/.config}/work-backup/env"
 # shellcheck source=/dev/null
 [ -r "$conf" ] && . "$conf"
 src="${WORK_BACKUP_SRC:-$HOME/Documents/work}"
 : "${WORK_BACKUP_DEST:?set WORK_BACKUP_DEST in $conf}"
 
-exclude='(^|.*/)(\.pixi|\.venv|node_modules|__pycache__|\.ipynb_checkpoints|\.mypy_cache|\.pytest_cache|\.ruff_cache|\.scratch)/.*'
+exclude='(^|.*/)(\.pixi|\.venv|venv|node_modules|__pycache__|\.ipynb_checkpoints|\.mypy_cache|\.pytest_cache|\.ruff_cache|\.scratch)/.*'
 
 exec gcloud storage rsync --recursive --exclude="$exclude" "$@" "$src" "$WORK_BACKUP_DEST"
