@@ -32,17 +32,16 @@ HARMLESS = "parallel composite upload"
 
 
 def find_entry(lines):
-    """Return (start, end) of the marked entry, or None."""
+    """Return (start, end) of the marked entry's own text, or None.
+
+    The entry ends at the next heading of any level, so child headings (notes
+    filed under it) are kept.
+    """
     for i, line in enumerate(lines):
         if line.strip() == MARK:
             start = max(j for j in range(i + 1) if lines[j].startswith("*"))
-            level = len(lines[start]) - len(lines[start].lstrip("*"))
             end = next(
-                (
-                    k
-                    for k in range(start + 1, len(lines))
-                    if re.match(rf"\*{{1,{level}}} ", lines[k])
-                ),
+                (k for k in range(start + 1, len(lines)) if re.match(r"\*+ ", lines[k])),
                 len(lines),
             )
             return start, end
