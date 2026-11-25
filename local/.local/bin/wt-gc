@@ -2,7 +2,7 @@
 # wt-gc: remove git worktrees and local branches whose PR is merged or closed.
 #
 #   wt-gc [--apply] [REPO...]     (default REPO: current directory; non-repos are skipped)
-#   wt-gc --remote [REPO...]      print delete commands for origin branches, change nothing
+#   wt-gc --remote [REPO...]      print delete commands for your origin branches, change nothing
 #
 # Dry run by default. With --apply:
 #   MERGED PR -> remove worktree and delete local branch
@@ -12,10 +12,25 @@
 # that are not in the PR head (all reported for a manual look).
 # Ignored files (.venv, scratch dirs) go with the worktree.
 # Local branches without a worktree are deleted when their PR is merged and
-# every local commit is in the PR head. main, master and branches that also
-# exist on the upstream remote are never touched.
-# --remote lists origin branches whose PR is merged or closed and that still
-# point at the PR head, as `git push origin --delete` commands to run by hand.
+# every local commit is in the PR head.
+#
+# Whose PR counts:
+#   PRs are looked up in the base repo: the `upstream` remote, or `origin`
+#   when there is no upstream. A branch named pr-<N> maps to PR N, whoever
+#   opened it (a local checkout made for review). Any other branch matches
+#   only a PR you opened (`gh api user`), so a branch that shares a name with
+#   someone else's PR counts as "no PR".
+# Never touched: main, master, and any branch name that exists on upstream
+#   right now (checked with `git ls-remote`, not with stale tracking refs).
+#   A repo whose upstream cannot be reached is skipped.
+#
+# --remote lists origin branches whose PR is merged or closed, whose PR head
+# is in your fork, and that still point at the PR head, as
+# `git push origin --delete` commands to run by hand. It only runs when you
+# own origin, so it never lists branches in a shared repo.
+#
+# Output lines start with a fixed tag (merged, closed, open, no PR, unsure,
+# dirty, detached, locked, missing, branch, skip). wt-gc-org reads these tags.
 set -euo pipefail
 
 apply=0
@@ -25,38 +40,60 @@ for a in "$@"; do
   case "$a" in
     --apply) apply=1 ;;
     --remote) remote=1 ;;
-    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) awk 'NR == 1 { next } !/^#/ { exit } { sub(/^# ?/, ""); print }' "$0"; exit 0 ;;
     *) repos+=("$a") ;;
   esac
 done
 [ ${#repos[@]} -eq 0 ] && repos=(.)
 
+# Your GitHub login. Without it no PR can be tied to you, so stop.
+me=$(gh api user -q .login 2>/dev/null) || true
+if [ -z "$me" ]; then echo "wt-gc: cannot read GitHub login (gh api user)" >&2; exit 1; fi
+
+# Set per repo in the main loop and read by the functions below.
+base=""            # OWNER/REPO where PRs live
+upstream_heads=""  # branch names on upstream, one per line
+
+# run CMD...: run CMD with --apply, else print it.
 run() { if [ $apply -eq 1 ]; then "$@" || echo "  failed: $*"; else echo "  would run: $*"; fi; }
 
-# Print "<number> <state> <head sha>" for the PR of branch $2 (repo at $1).
-# Branches named pr-<N> map to PR N, others are looked up by head branch name.
+# repo_slug REPO REMOTE: print OWNER/REPO of a GitHub remote, or fail.
+# Reads the configured URL, so url.*.insteadOf rewrites do not change it.
+repo_slug() {
+  local url
+  url=$(git -C "$1" config --get "remote.$2.url") || return 1
+  [[ $url =~ github\.com[:/]([^/]+)/([^/]+)$ ]] || return 1
+  echo "${BASH_REMATCH[1]}/${BASH_REMATCH[2]%.git}"
+}
+
+# pr_state BRANCH: print "NUMBER STATE HEAD_SHA HEAD_OWNER" for the PR of
+# BRANCH in $base, or nothing. pr-<N> maps to PR N whoever opened it. Other
+# names match the newest PR with that head branch that you ($me) opened.
 pr_state() {
-  local q='"\(.number) \(.state) \(.headRefOid)"'
-  if [[ "$2" =~ ^pr-([0-9]+)$ ]]; then
-    (cd "$1" && gh pr view "${BASH_REMATCH[1]}" --json number,state,headRefOid -q "$q") 2>/dev/null || true
+  local q='"\(.number) \(.state) \(.headRefOid) \(.headRepositoryOwner.login)"'
+  local fields=number,state,headRefOid,headRepositoryOwner,author
+  if [[ $1 =~ ^pr-([0-9]+)$ ]]; then
+    gh pr view "${BASH_REMATCH[1]}" -R "$base" --json "$fields" -q "$q" 2>/dev/null || true
   else
-    (cd "$1" && gh pr list --head "$2" --state all --limit 1 --json number,state,headRefOid -q ".[] | $q") 2>/dev/null || true
+    { gh pr list -R "$base" --head "$1" --state all --limit 100 --json "$fields" \
+        -q ".[] | select(.author.login == \"$me\") | $q" 2>/dev/null || true; } | head -n 1
   fi
 }
 
-# Shared branches that must never be deleted.
+# protected BRANCH: true for shared branches that must never be deleted.
 protected() {
-  [[ "$2" =~ ^(main|master)$ ]] || git -C "$1" show-ref -q --verify "refs/remotes/upstream/$2"
+  [[ $1 =~ ^(main|master)$ ]] || grep -qxF -- "$1" <<<"$upstream_heads"
 }
 
-# Delete local branches of merged PRs that no worktree has checked out.
+# local_branches MAIN: delete local branches of merged PRs that no worktree
+# has checked out, when every local commit is in the PR head.
 local_branches() {
-  local main=$1 b wt num state head
+  local main=$1 b wt num state head owner
   git -C "$main" for-each-ref refs/heads --format='%(refname:short)%09%(worktreepath)' |
   while IFS=$'\t' read -r b wt; do
     [ -n "$wt" ] && continue
-    protected "$main" "$b" && continue
-    read -r num state head <<<"$(pr_state "$main" "$b")" || true
+    protected "$b" && continue
+    read -r num state head owner <<<"$(pr_state "$b")" || true
     [ "${state:-}" = MERGED ] || continue
     if git -C "$main" merge-base --is-ancestor "refs/heads/$b" "$head" 2>/dev/null; then
       echo "branch   [$b] PR #$num MERGED"
@@ -67,31 +104,24 @@ local_branches() {
   done
 }
 
-# Print delete commands for origin branches of merged or closed PRs.
+# remote_branches MAIN: print delete commands for origin branches of your
+# merged or closed PRs that still point at the PR head.
 remote_branches() {
-  local main=$1 sha ref b num state head
+  local main=$1 sha ref b num state head owner
   git -C "$main" ls-remote --heads origin 2>/dev/null |
   while read -r sha ref; do
     b=${ref#refs/heads/}
-    protected "$main" "$b" && continue
-    read -r num state head <<<"$(pr_state "$main" "$b")" || true
-    if [[ "${state:-}" =~ ^(MERGED|CLOSED)$ ]] && [ "$sha" = "$head" ]; then
+    protected "$b" && continue
+    read -r num state head owner <<<"$(pr_state "$b")" || true
+    if [[ ${state:-} =~ ^(MERGED|CLOSED)$ ]] && [ "${owner:-}" = "$me" ] && [ "$sha" = "$head" ]; then
       echo "git -C $main push origin --delete $b   # PR #$num $state"
     fi
   done
 }
 
-declare -A seen
-for repo in "${repos[@]}"; do
-  # Not a repo (globs match plain folders too), or a repo seen through another worktree.
-  main=$(git -C "$repo" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p') || true
-  [ -z "$main" ] || [ -n "${seen[$main]:-}" ] && continue
-  seen[$main]=1
-  echo "== $main"
-  if [ $remote -eq 1 ]; then
-    remote_branches "$main"
-    continue
-  fi
+# worktrees MAIN: remove linked worktrees whose PR is merged or closed.
+worktrees() {
+  local main=$1 path branch locked num state head owner
   git -C "$main" worktree list --porcelain | awk '
     /^worktree /{p=substr($0,10); b=""; l=0}
     /^branch /{b=substr($0,8); sub("refs/heads/","",b)}
@@ -104,9 +134,9 @@ for repo in "${repos[@]}"; do
     if [ "$locked" = 1 ]; then echo "locked   $path"; continue; fi
     if [ "$branch" = - ]; then echo "detached $path (check by hand)"; continue; fi
     if [ -n "$(git -C "$path" status --porcelain)" ]; then echo "dirty    $path [$branch]"; continue; fi
-    read -r num state head <<<"$(pr_state "$path" "$branch")" || true
+    read -r num state head owner <<<"$(pr_state "$branch")" || true
     # Same name is not enough: every local commit must be in the PR head.
-    if [[ "${state:-}" =~ ^(MERGED|CLOSED)$ ]] &&
+    if [[ ${state:-} =~ ^(MERGED|CLOSED)$ ]] &&
        ! git -C "$path" merge-base --is-ancestor HEAD "$head" 2>/dev/null; then
       echo "unsure   $path [$branch] PR #$num $state, local commits not in PR head (check by hand)"
       continue
@@ -123,6 +153,36 @@ for repo in "${repos[@]}"; do
       *)    echo "no PR    $path [$branch]" ;;
     esac
   done
+}
+
+declare -A seen
+for repo in "${repos[@]}"; do
+  # Not a repo (globs match plain folders too), or a repo seen through another worktree.
+  main=$(git -C "$repo" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p') || true
+  [ -z "$main" ] || [ -n "${seen[$main]:-}" ] && continue
+  seen[$main]=1
+  echo "== $main"
+
+  if ! base=$(repo_slug "$main" upstream || repo_slug "$main" origin); then
+    echo "skip     no GitHub upstream or origin remote"; continue
+  fi
+  upstream_heads=""
+  if git -C "$main" remote get-url upstream >/dev/null 2>&1; then
+    if ! upstream_heads=$(git -C "$main" ls-remote --heads upstream); then
+      echo "skip     cannot list upstream branches"; continue
+    fi
+    upstream_heads=$(sed 's|.*refs/heads/||' <<<"$upstream_heads")
+  fi
+
+  if [ $remote -eq 1 ]; then
+    origin=$(repo_slug "$main" origin) || origin=""
+    if [ "${origin%%/*}" != "$me" ]; then
+      echo "skip     origin ${origin:-?} is not owned by $me"; continue
+    fi
+    remote_branches "$main"
+    continue
+  fi
+  worktrees "$main"
   run git -C "$main" worktree prune
   local_branches "$main"
 done
