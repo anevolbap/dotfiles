@@ -57,6 +57,7 @@ def test_fails_without_destination(env):
     "path, skipped",
     [
         ("repos/client/.pixi/envs/default/bin/python", True),
+        ("repos/a/venv/lib/site.py", True),
         (".pixi/x", True),
         ("repos/client/.scratch/rendered/deck.html", True),
         ("repos/a/src/pkg/__pycache__/m.pyc", True),
