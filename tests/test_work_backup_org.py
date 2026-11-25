@@ -91,3 +91,14 @@ def test_refiled_entry_keeps_its_level_and_place(tmp_path):
     after = run(org, "exit-code")
     assert after.count("Work backup") == 1
     assert "** Admin\n*** TODO Work backup" in after
+
+
+def test_child_headings_survive_a_run(tmp_path):
+    org = tmp_path / "work.org"
+    org.write_text(WORK)
+    run(org, "success")
+    text = org.read_text().replace("* Projects\n", "*** Notes\nRestore steps.\n* Projects\n")
+    org.write_text(text)
+    after = run(org, "exit-code")
+    assert "*** Notes\nRestore steps.\n* Projects\n" in after
+    assert any(x.startswith("NEXT:") for x in entry(after))
