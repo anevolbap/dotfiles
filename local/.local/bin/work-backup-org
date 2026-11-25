@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""
+work-backup-org: keep a recurring "Work backup" TODO in work.org up to date.
+
+Run by work-backup.service as ExecStopPost, so systemd sets SERVICE_RESULT
+("success" or a failure reason) and INVOCATION_ID.
+
+The entry lives under the Inbox of work.org until you refile it; it is found by
+its :WORK_BACKUP: property. After a successful run, SCHEDULED moves to two days
+from today (.+2d) and LAST_REPEAT records the run, as marking it DONE in Emacs
+would. A daily run keeps the date in the future, so the entry shows in the
+agenda only when no backup has succeeded for two days. After a failed run the
+date stays and a NEXT: line with the error puts the entry in the "p" view.
+
+The file is never written while Emacs has unsaved changes in it (the next run
+retries). WORK_ORG overrides the file (tests).
+"""
+
+import os
+import re
+import subprocess
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+HOME = str(Path.home())
+WORK_ORG = os.environ.get("WORK_ORG", f"{HOME}/Documents/work/org/work.org")
+PARENT = "* Inbox"
+TITLE = "Work backup"
+MARK = ":WORK_BACKUP: status"
+# gcloud prints this as ERROR, but the upload goes on without the feature.
+HARMLESS = "parallel composite upload"
+
+
+def find_entry(lines):
+    """Return (start, end) of the marked entry, or None."""
+    for i, line in enumerate(lines):
+        if line.strip() == MARK:
+            start = max(j for j in range(i + 1) if lines[j].startswith("*"))
+            level = len(lines[start]) - len(lines[start].lstrip("*"))
+            end = next(
+                (
+                    k
+                    for k in range(start + 1, len(lines))
+                    if re.match(rf"\*{{1,{level}}} ", lines[k])
+                ),
+                len(lines),
+            )
+            return start, end
+    return None
+
+
+def last_error():
+    """The last gcloud ERROR line of this run, from the journal."""
+    inv = os.environ.get("INVOCATION_ID")
+    if not inv:
+        return ""
+    r = subprocess.run(
+        ["journalctl", "--user", f"_SYSTEMD_INVOCATION_ID={inv}", "-o", "cat", "--no-pager"],
+        capture_output=True,
+        text=True,
+    )
+    errors = [x for x in r.stdout.splitlines() if "ERROR" in x and HARMLESS not in x]
+    return errors[-1].strip()[:300] if errors else ""
+
+
+def build(stars, scheduled, last_ok, result, now):
+    lines = [f"{stars} TODO {TITLE}", f"SCHEDULED: <{scheduled:%Y-%m-%d %a} .+2d>", ":PROPERTIES:"]
+    if last_ok:
+        lines.append(f":LAST_REPEAT: {last_ok}")
+    lines += [MARK, ":END:", ""]
+    lines.append("Daily backup of ~/Documents/work to GCS (work-backup.timer, 19:00).")
+    if result != "success":
+        error = last_error()
+        lines.append(f"Last run FAILED {now:%Y-%m-%d %H:%M} ({result}){': ' + error if error else ''}")
+        lines += [
+            "",
+            "NEXT: read journalctl --user -u work-backup, fix the cause, "
+            "then run systemctl --user start work-backup.",
+        ]
+    return lines + [""]
+
+
+def unsaved_in_emacs(path):
+    expr = (
+        f'(let ((b (find-buffer-visiting "{path}"))) '
+        "(and b (buffer-modified-p b) t))"
+    )
+    try:
+        r = subprocess.run(
+            ["emacsclient", "-e", expr], capture_output=True, text=True, timeout=10
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False  # no daemon, so no buffer can hold unsaved changes
+    return r.returncode == 0 and r.stdout.strip() == "t"
+
+
+def update(path, result, now):
+    lines = Path(path).read_text().split("\n")
+    found = find_entry(lines)
+    stars, scheduled, last_ok = "**", date.today(), ""
+    if found:
+        start, end = found
+        old = lines[start:end]
+        stars = old[0].split(" ", 1)[0]
+        for line in old:
+            m = re.search(r"SCHEDULED: <(\d{4}-\d{2}-\d{2})", line)
+            if m:
+                scheduled = date.fromisoformat(m.group(1))
+            if line.startswith(":LAST_REPEAT:"):
+                last_ok = line.split(None, 1)[1]
+    else:
+        parent = lines.index(PARENT)
+        start = end = next(
+            (k for k in range(parent + 1, len(lines)) if lines[k].startswith("* ")),
+            len(lines),
+        )
+    if result == "success":
+        scheduled = now.date() + timedelta(days=2)
+        last_ok = f"[{now:%Y-%m-%d %a %H:%M}]"
+    if unsaved_in_emacs(path):
+        return "skipped, Emacs has unsaved changes"
+    lines[start:end] = build(stars, scheduled, last_ok, result, now)
+    Path(path).write_text("\n".join(lines))
+    return f"{result}, scheduled {scheduled}"
+
+
+def main():
+    result = os.environ.get("SERVICE_RESULT", "unknown")
+    print(f"work-backup-org: {WORK_ORG}: {update(WORK_ORG, result, datetime.now())}")
+
+
+if __name__ == "__main__":
+    main()
