@@ -11,7 +11,9 @@
 #
 # Files deleted locally stay in the bucket: there is no
 # --delete-unmatched-destination-objects. Environments and caches are skipped,
-# since the lock files rebuild them. Symlinks are skipped (gcloud default).
+# since the lock files rebuild them. Agent worktrees (.claude/worktrees) are
+# skipped too: their work belongs on pushed branches. Symlinks are skipped
+# (gcloud default).
 # Run daily by work-backup.timer; output goes to journalctl --user -u work-backup.
 set -euo pipefail
 
@@ -29,6 +31,6 @@ conf="${XDG_CONFIG_HOME:-$HOME/.config}/work-backup/env"
 src="${WORK_BACKUP_SRC:-$HOME/Documents/work}"
 : "${WORK_BACKUP_DEST:?set WORK_BACKUP_DEST in $conf}"
 
-exclude='(^|.*/)(\.pixi|\.venv|venv|node_modules|__pycache__|\.ipynb_checkpoints|\.mypy_cache|\.pytest_cache|\.ruff_cache|\.scratch)/.*'
+exclude='(^|.*/)(\.pixi|\.venv|venv|node_modules|__pycache__|\.ipynb_checkpoints|\.mypy_cache|\.pytest_cache|\.ruff_cache|\.scratch|\.claude/worktrees)/.*'
 
 exec gcloud storage rsync --recursive --exclude="$exclude" "$@" "$src" "$WORK_BACKUP_DEST"

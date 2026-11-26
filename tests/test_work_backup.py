@@ -66,6 +66,9 @@ def test_fails_without_destination(env):
         ("repos/client/pixi.lock", False),
         ("repos/client/.envrc", False),
         ("repos/client/.git/HEAD", False),
+        ("repos/widget-kit/.claude/worktrees/issue-1/README.md", True),
+        ("repos/widget-kit/.claude/worktrees/issue-1/.git", True),
+        ("repos/widget-kit/.claude/settings.json", False),
     ],
 )
 def test_exclude_pattern(env, path, skipped):

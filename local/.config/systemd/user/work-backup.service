@@ -10,3 +10,5 @@ ExecStart=%h/.local/bin/work-backup
 # Runs after every run, failed or not: work-backup-org updates the recurring
 # "Work backup" TODO in work.org. The "-" keeps its errors out of the result.
 ExecStopPost=-%h/.local/bin/work-backup-org
+# A desktop popup when a run fails, so a failure does not wait for the agenda.
+ExecStopPost=-/bin/sh -c '[ "$$SERVICE_RESULT" = success ] || notify-send -u critical "Work backup failed" "$$SERVICE_RESULT. See journalctl --user -u work-backup"'
