@@ -1,6 +1,7 @@
 """Tests for local/.local/bin/work-backup-org."""
 
 import os
+import re
 import subprocess
 from datetime import date, timedelta
 from pathlib import Path
@@ -104,12 +105,14 @@ def test_child_headings_survive_a_run(tmp_path):
     assert any(x.startswith("NEXT:") for x in entry(after))
 
 
-def test_last_runs_line_keeps_five_newest_first(tmp_path):
+def test_last_runs_list_keeps_five_newest_first(tmp_path):
     org = tmp_path / "work.org"
     org.write_text(WORK)
     for result in ["success", "exit-code", "success", "success", "timeout", "success"]:
         run(org, result)
-    runs = [x for x in entry(org.read_text()) if x.startswith("Last runs: ")]
-    assert len(runs) == 1
-    items = runs[0].removeprefix("Last runs: ").split(", ")
-    assert [x.split()[0] for x in items] == ["OK", "FAIL", "OK", "OK", "FAIL"]
+    e = entry(org.read_text())
+    assert e.count("Last runs:") == 1
+    start = e.index("Last runs:") + 1
+    items = [x for x in e[start:start + 6] if x.startswith("- ")]
+    assert [x.split()[1] for x in items] == ["OK", "FAIL", "OK", "OK", "FAIL"]
+    assert all(re.fullmatch(r"- (OK|FAIL) \[\d{4}-\d{2}-\d{2} \w{3} \d{2}:\d{2}\]", x) for x in items)

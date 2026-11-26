@@ -20,6 +20,7 @@ import os
 import re
 import subprocess
 from datetime import date, datetime, timedelta
+from itertools import takewhile
 from pathlib import Path
 
 HOME = str(Path.home())
@@ -27,8 +28,8 @@ WORK_ORG = os.environ.get("WORK_ORG", f"{HOME}/Documents/work/org/work.org")
 PARENT = "* Inbox"
 TITLE = "Work backup"
 MARK = ":WORK_BACKUP: status"
-# One body line with the latest runs, newest first: "Last runs: OK 11-26 19:01, FAIL ..."
-RUNS = "Last runs: "
+# The latest runs, newest first, as a list under this line: "- OK [2026-11-26 Thu 19:01]"
+RUNS = "Last runs:"
 KEEP_RUNS = 5
 # gcloud prints this as ERROR, but the upload goes on without the feature.
 HARMLESS = "parallel composite upload"
@@ -70,10 +71,11 @@ def build(stars, scheduled, last_ok, runs, result, now):
     if last_ok:
         lines.append(f":LAST_REPEAT: {last_ok}")
     lines += [MARK, ":END:", ""]
-    lines.append("Daily backup of ~/Documents/work to GCS (work-backup.timer, 19:00).")
-    lines.append(RUNS + ", ".join(runs))
+    lines.append("Daily backup of ~~/Documents/work~ to GCS (work-backup.timer, 19:00).")
+    lines += ["", RUNS, *runs]
     if result != "success":
         error = last_error()
+        lines.append("")
         lines.append(f"Last run FAILED {now:%Y-%m-%d %H:%M} ({result}){': ' + error if error else ''}")
         lines += [
             "",
@@ -105,14 +107,14 @@ def update(path, result, now):
         start, end = found
         old = lines[start:end]
         stars = old[0].split(" ", 1)[0]
-        for line in old:
+        for i, line in enumerate(old):
             m = re.search(r"SCHEDULED: <(\d{4}-\d{2}-\d{2})", line)
             if m:
                 scheduled = date.fromisoformat(m.group(1))
             if line.startswith(":LAST_REPEAT:"):
                 last_ok = line.split(None, 1)[1]
-            if line.startswith(RUNS):
-                runs = line.removeprefix(RUNS).split(", ")
+            if line == RUNS:
+                runs = list(takewhile(lambda x: x.startswith("- "), old[i + 1 :]))
     else:
         parent = lines.index(PARENT)
         start = end = next(
@@ -122,7 +124,7 @@ def update(path, result, now):
     if result == "success":
         scheduled = now.date() + timedelta(days=2)
         last_ok = f"[{now:%Y-%m-%d %a %H:%M}]"
-    runs = [f"{'OK' if result == 'success' else 'FAIL'} {now:%m-%d %H:%M}"] + runs[: KEEP_RUNS - 1]
+    runs = [f"- {'OK' if result == 'success' else 'FAIL'} [{now:%Y-%m-%d %a %H:%M}]"] + runs[: KEEP_RUNS - 1]
     if unsaved_in_emacs(path):
         return "skipped, Emacs has unsaved changes"
     lines[start:end] = build(stars, scheduled, last_ok, runs, result, now)
