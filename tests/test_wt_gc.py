@@ -28,6 +28,8 @@ def jq(data):
     sys.stdout.write(subprocess.run(["jq", "-r", opt("-q")], input=json.dumps(data),
                                     capture_output=True, text=True, check=True).stdout)
 prs = json.load(open(os.path.join(d, "prs.json")))
+if args[0] == "pr" and os.environ.get("FAKE_GH_FAIL"):
+    sys.exit(1)
 if args[:2] == ["api", "user"]:
     print(os.environ["FAKE_GH_LOGIN"])
 elif args[:2] == ["pr", "list"]:
@@ -116,13 +118,17 @@ def env(tmp_path):
         def set_login(self, login):
             environ["FAKE_GH_LOGIN"] = login
 
+        def fail_gh(self):
+            environ["FAKE_GH_FAIL"] = "1"
+
     return Env()
 
 
 def test_remote_lists_own_merged_branch(env):
     sha = env.branch("feat/a")
     env.prs((1, "MERGED", "feat/a", sha, ME))
-    assert "push origin --delete feat/a   # PR #1 MERGED" in env.wt_gc("--remote")
+    out = env.wt_gc("--remote")
+    assert f"git -C {env.path} push origin --delete \\\n  feat/a\n" in out
 
 
 def test_remote_skips_other_peoples_pr_with_same_name(env):
@@ -173,7 +179,7 @@ def test_apply_deletes_own_merged_local_branch(env):
     sha = env.branch("feat/e", push=False)
     env.prs((8, "MERGED", "feat/e", sha, ME))
     out = env.wt_gc("--apply")
-    assert "branch   [feat/e] PR #8 MERGED" in out
+    assert "branch   feat/e PR #8 merged: delete branch" in out
     assert env.git("branch", "--list", "feat/e") == ""
 
 
@@ -207,7 +213,8 @@ def test_own_merged_worktree_is_removed(env, tmp_path):
     env.git("worktree", "add", "-q", str(wt), "feat/z")
     env.prs((12, "MERGED", "feat/z", sha, ME))
     out = env.wt_gc("--apply")
-    assert f"merged   {wt} [feat/z] PR #12" in out
+    assert f"merged   {wt} [feat/z] PR #12, " in out
+    assert out.splitlines()[1].endswith(": remove worktree and branch")
     assert not wt.exists()
 
 
@@ -217,15 +224,15 @@ def test_own_pr_pushed_to_upstream_counts_locally_but_not_remotely(env, tmp_path
     wt = tmp_path / "wt-w"
     env.git("worktree", "add", "-q", str(wt), "fix/w")
     env.prs((13, "OPEN", "fix/w", sha, "org", ME))
-    assert f"open     {wt} [fix/w] PR #13" in env.wt_gc()
+    assert "open     1 PR, nothing to do: #13" in env.wt_gc()
     env.prs((13, "MERGED", "fix/w", sha, "org", ME))
     assert "--delete" not in env.wt_gc("--remote")
 
 
 def summary(out):
-    """Return the summary block: the lines from "-- summary" to the end."""
+    """Return the summary block: the lines from "-- " to the end."""
     lines = out.splitlines()
-    return lines[next(i for i, l in enumerate(lines) if l.startswith("-- summary")):]
+    return lines[next(i for i, l in enumerate(lines) if l.startswith("-- ")):]
 
 
 def test_dry_run_summary_counts_without_changing_anything(env, tmp_path):
@@ -241,14 +248,14 @@ def test_dry_run_summary_counts_without_changing_anything(env, tmp_path):
     env.git("worktree", "add", "-q", str(wt_c), "feat/c")
     env.prs((1, "MERGED", "feat/a", sha_a, ME), (2, "MERGED", "feat/b", sha_b, ME))
 
-    block = summary(env.wt_gc())
-    assert block[0] == "-- summary: 1 repos, dry run, nothing changed"
-    assert block[1].startswith("   would remove 1 worktrees, ")
-    assert block[1].endswith("(PRs #1)")
-    assert "1.9MB" in block[1] or "2.0MB" in block[1]
-    assert block[2] == "   would delete 2 local branches (PRs #1 #2)"
-    assert block[3] == "   kept: 1 no PR"
-    assert block[4] == "   run again with --apply to do it"
+    out = env.wt_gc()
+    assert "would run" not in out
+    block = summary(out)
+    assert block[0] == "-- 1 repo, dry run: nothing changed"
+    assert block[1] in ("   remove  1 worktree (1.9MB), 2 branches",
+                        "   remove  1 worktree (2.0MB), 2 branches")
+    assert block[2] == "   check   1: 1 no PR"
+    assert block[3] == "   run with --apply to do it"
     assert wt.is_dir()
     assert env.git("branch", "--list", "feat/b") != ""
 
@@ -259,10 +266,10 @@ def test_apply_summary_reports_what_was_done(env, tmp_path):
     env.git("worktree", "add", "-q", str(wt), "feat/a")
     env.prs((1, "MERGED", "feat/a", sha, ME))
     block = summary(env.wt_gc("--apply"))
-    assert block[0] == "-- summary: 1 repos, applied"
-    assert block[1].startswith("   removed 1 worktrees, ")
-    assert block[2] == "   deleted 1 local branches (PRs #1)"
-    assert block[3] == "   kept: nothing"
+    assert block[0] == "-- 1 repo, applied"
+    assert block[1].startswith("   removed 1 worktree (")
+    assert block[1].endswith("), 1 branch")
+    assert len(block) == 2
 
 
 def test_remote_summary_counts_merged_and_closed(env):
@@ -270,8 +277,8 @@ def test_remote_summary_counts_merged_and_closed(env):
     sha_b = env.branch("feat/b")
     env.prs((1, "MERGED", "feat/a", sha_a, ME), (2, "CLOSED", "feat/b", sha_b, ME))
     block = summary(env.wt_gc("--remote"))
-    assert block[1] == "   to delete by hand: 2 origin branches (1 merged PRs, 1 closed PRs)"
-    assert block[2] == "   closed PRs were never merged: check those branches first"
+    assert block[1] == "   delete  1 origin branch of merged PRs: run the command above"
+    assert block[2] == "   check   1 origin branch of closed PRs, never merged"
 
 
 def test_wt_gc_org_ignores_summary(env, tmp_path):
@@ -288,3 +295,36 @@ def test_wt_gc_org_ignores_summary(env, tmp_path):
     text = files["TASKS_ORG"].read_text()
     assert text.count("- [ ] ") == 1
     assert "no PR" in text and "kept:" not in text and "would remove" not in text
+
+
+def test_groups_actions_before_checks_and_open_prs_last(env, tmp_path):
+    shas = {b: env.branch(b, push=False) for b in ("feat/a", "feat/b", "feat/c")}
+    for b in shas:
+        env.git("worktree", "add", "-q", str(tmp_path / b.replace("/", "-")), b)
+    env.prs((1, "OPEN", "feat/a", shas["feat/a"], ME), (2, "MERGED", "feat/c", shas["feat/c"], ME))
+    tags = [l.split()[0] + (" PR" if l.startswith("no PR") else "") for l in env.wt_gc().splitlines()[1:4]]
+    assert tags == ["merged", "no PR", "open"]
+
+
+def test_gh_failure_is_an_error_not_no_pr(env, tmp_path):
+    env.branch("feat/a", push=False)
+    wt = tmp_path / "wt-a"
+    env.git("worktree", "add", "-q", str(wt), "feat/a")
+    env.fail_gh()
+    out = env.wt_gc("--apply")
+    assert f"error    {wt} [feat/a]: GitHub lookup failed" in out
+    assert "no PR" not in out
+    assert "warning: 1 GitHub lookup failed, those items were left alone" in out
+    assert wt.is_dir()
+
+
+def test_branch_with_extra_commits_is_a_check_not_a_removal(env):
+    sha = env.branch("feat/a", push=False)
+    env.git("checkout", "-q", "feat/a")
+    env.git("commit", "-q", "--allow-empty", "-m", "more")
+    env.git("checkout", "-q", "main")
+    env.prs((1, "MERGED", "feat/a", sha, ME))
+    out = env.wt_gc()
+    assert "branch   feat/a PR #1 merged: has commits not in the PR, kept" in out
+    block = summary(out)
+    assert block[1:] == ["   remove  nothing", "   check   1: 1 branch with extra commits"]

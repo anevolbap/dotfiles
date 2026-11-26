@@ -2,7 +2,7 @@
 # wt-gc: remove git worktrees and local branches whose PR is merged or closed.
 #
 #   wt-gc [--apply] [REPO...]     (default REPO: current directory; non-repos are skipped)
-#   wt-gc --remote [REPO...]      print delete commands for your origin branches, change nothing
+#   wt-gc --remote [REPO...]      print a delete command for your origin branches, change nothing
 #
 # Dry run by default. With --apply:
 #   MERGED PR -> remove worktree and delete local branch
@@ -24,16 +24,20 @@
 #   right now (checked with `git ls-remote`, not with stale tracking refs).
 #   A repo whose upstream cannot be reached is skipped.
 #
-# --remote lists origin branches whose PR is merged or closed, whose PR head
-# is in your fork, and that still point at the PR head, as
-# `git push origin --delete` commands to run by hand. It only runs when you
-# own origin, so it never lists branches in a shared repo.
+# --remote prints one `git push origin --delete` command, to run by hand, for
+# origin branches whose PR is merged, whose PR head is in your fork, and that
+# still point at the PR head. Branches of closed PRs are listed apart, since
+# they were never merged. It only runs when you own origin, so it never
+# touches a shared repo.
 #
-# Output lines start with a fixed tag (merged, closed, open, no PR, unsure,
-# dirty, detached, locked, missing, branch, skip). wt-gc-org reads these tags.
-# A summary block ends every run: worktrees removed and the disk space they
-# use, local branches deleted with their PRs, and what was kept and why.
-# Its lines start with "--" or spaces, so wt-gc-org ignores them.
+# Output: one block per repo, headed "== /path/to/repo", in three groups.
+#   to do   merged, closed (worktrees), branch (local branches), missing
+#   check   dirty, no PR, detached, unsure, error, branch (with extra commits)
+#   leave   locked, then one "open" line with the open PRs
+# Each line starts with its tag; wt-gc-org reads the tags. An "error" line
+# means a GitHub lookup failed, so that item was left alone; wt-gc-org does
+# not report it. A summary ends every run. Its lines start with "--" or
+# spaces, so wt-gc-org ignores them.
 set -euo pipefail
 
 apply=0
@@ -53,25 +57,56 @@ done
 me=$(gh api user -q .login 2>/dev/null) || true
 if [ -z "$me" ]; then echo "wt-gc: cannot read GitHub login (gh api user)" >&2; exit 1; fi
 
-# Set per repo in the main loop and read by the functions below.
+# Per repo, set in the main loop.
 base=""            # OWNER/REPO where PRs live
 upstream_heads=""  # branch names on upstream, one per line
+todo="" check="" leave="" open_prs=""  # output lines by group, open PR list
 
 # Totals for the summary, over all repos.
 n_repos=0
-n_wt=0 kb_wt=0 prs_wt=""   # worktrees removed, their size in KiB, " #N" list
-n_br=0 prs_br=""           # local branches deleted, " #N" list
-n_rm_merged=0 n_rm_closed=0  # --remote: origin branches listed
-declare -A keep            # tag -> worktrees or branches kept
+n_wt=0 kb_wt=0 n_br=0  # worktrees removed and their size in KiB, branches deleted
+n_merged=0 n_closed=0  # --remote: origin branches of merged and closed PRs
+declare -A count       # GROUP/TAG -> items reported with that tag
 
-# run CMD...: run CMD with --apply, else print it. Fails when CMD fails.
+# run CMD...: with --apply run CMD quietly, and on failure add a "failed"
+# line to the to-do group and fail. Without --apply do nothing.
 run() {
-  if [ $apply -eq 0 ]; then echo "  would run: $*"; return 0; fi
-  "$@" || { echo "  failed: $*"; return 1; }
+  [ $apply -eq 1 ] || return 0
+  local err
+  err=$("$@" 2>&1 >/dev/null) || { todo+="  failed: $* (${err%%$'\n'*})"$'\n'; return 1; }
+}
+
+# note GROUP TAG TEXT: add "TAG TEXT" to GROUP (todo, check, leave), count it.
+note() {
+  local line
+  line=$(printf '%-8s %s' "$2" "$3")
+  case $1 in
+    todo) todo+="$line"$'\n' ;;
+    check) check+="$line"$'\n' ;;
+    leave) leave+="$line"$'\n' ;;
+  esac
+  count[$1/$2]=$((${count[$1/$2]:-0} + 1))
+}
+
+# flush: print the current repo's lines, group by group, and clear them.
+flush() {
+  printf '%s' "$todo" "$check" "$leave"
+  if [ -n "$open_prs" ]; then
+    # shellcheck disable=SC2086  # split the " #N" list into words
+    open_prs=$(printf '%s\n' $open_prs | sort -t'#' -k2 -n | paste -sd' ')
+    printf '%-8s %s\n' open "$(plural "$(wc -w <<<"$open_prs")" PR PRs), nothing to do: $open_prs"
+  fi
+  todo="" check="" leave="" open_prs=""
 }
 
 # human KIB: print a size in KiB as 512KB, 1.2GB and so on.
 human() { numfmt --to=iec --suffix=B --from-unit=1024 "$1"; }
+
+# short PATH: print PATH with $HOME shown as ~.
+short() { local h='~'; echo "${1/#"$HOME"/$h}"; }
+
+# plural N ONE MANY: print "N ONE" or "N MANY".
+plural() { if [ "$1" -eq 1 ]; then echo "$1 $2"; else echo "$1 $3"; fi; }
 
 # repo_slug REPO REMOTE: print OWNER/REPO of a GitHub remote, or fail.
 # Reads the configured URL, so url.*.insteadOf rewrites do not change it.
@@ -83,16 +118,19 @@ repo_slug() {
 }
 
 # pr_state BRANCH: print "NUMBER STATE HEAD_SHA HEAD_OWNER" for the PR of
-# BRANCH in $base, or nothing. pr-<N> maps to PR N whoever opened it. Other
-# names match the newest PR with that head branch that you ($me) opened.
+# BRANCH in $base, or nothing when there is none. Fails when gh fails, so
+# a lookup error is never mistaken for "no PR". pr-<N> maps to PR N whoever
+# opened it. Other names match the newest PR with that head branch that
+# you ($me) opened.
 pr_state() {
   local q='"\(.number) \(.state) \(.headRefOid) \(.headRepositoryOwner.login)"'
-  local fields=number,state,headRefOid,headRepositoryOwner,author
+  local fields=number,state,headRefOid,headRepositoryOwner,author out
   if [[ $1 =~ ^pr-([0-9]+)$ ]]; then
-    gh pr view "${BASH_REMATCH[1]}" -R "$base" --json "$fields" -q "$q" 2>/dev/null || true
+    gh pr view "${BASH_REMATCH[1]}" -R "$base" --json "$fields" -q "$q" 2>/dev/null
   else
-    { gh pr list -R "$base" --head "$1" --state all --limit 100 --json "$fields" \
-        -q ".[] | select(.author.login == \"$me\") | $q" 2>/dev/null || true; } | head -n 1
+    out=$(gh pr list -R "$base" --head "$1" --state all --limit 100 --json "$fields" \
+            -q ".[] | select(.author.login == \"$me\") | $q" 2>/dev/null) || return 1
+    head -n 1 <<<"$out"
   fi
 }
 
@@ -101,55 +139,22 @@ protected() {
   [[ $1 =~ ^(main|master)$ ]] || grep -qxF -- "$1" <<<"$upstream_heads"
 }
 
-# local_branches MAIN: delete local branches of merged PRs that no worktree
-# has checked out, when every local commit is in the PR head.
-local_branches() {
-  local main=$1 b wt num state head owner
-  while IFS=$'\t' read -r b wt; do
-    [ -n "$wt" ] && continue
-    protected "$b" && continue
-    read -r num state head owner <<<"$(pr_state "$b")" || true
-    [ "${state:-}" = MERGED ] || continue
-    if git -C "$main" merge-base --is-ancestor "refs/heads/$b" "$head" 2>/dev/null; then
-      echo "branch   [$b] PR #$num MERGED"
-      if run git -C "$main" branch -D "$b"; then n_br=$((n_br + 1)); prs_br+=" #$num"; fi
-    else
-      echo "branch   [$b] PR #$num MERGED, local commits not in PR head (kept)"
-      kept unsure
-    fi
-  done < <(git -C "$main" for-each-ref refs/heads --format='%(refname:short)%09%(worktreepath)')
-}
-
-# remote_branches MAIN: print delete commands for origin branches of your
-# merged or closed PRs that still point at the PR head.
-remote_branches() {
-  local main=$1 sha ref b num state head owner
-  while read -r sha ref; do
-    b=${ref#refs/heads/}
-    protected "$b" && continue
-    read -r num state head owner <<<"$(pr_state "$b")" || true
-    if [[ ${state:-} =~ ^(MERGED|CLOSED)$ ]] && [ "${owner:-}" = "$me" ] && [ "$sha" = "$head" ]; then
-      echo "git -C $main push origin --delete $b   # PR #$num $state"
-      if [ "$state" = MERGED ]; then n_rm_merged=$((n_rm_merged + 1)); else n_rm_closed=$((n_rm_closed + 1)); fi
-    fi
-  done < <(git -C "$main" ls-remote --heads origin 2>/dev/null)
-}
-
 # worktrees MAIN: remove linked worktrees whose PR is merged or closed.
 worktrees() {
-  local main=$1 path branch locked num state head owner kb
+  local main=$1 path branch locked p info num state head owner kb
   while IFS=$'\t' read -r path branch locked; do
     [ "$path" = "$main" ] && continue
-    if [ ! -d "$path" ]; then echo "missing  $path (git worktree prune clears it)"; kept missing; continue; fi
-    if [ "$locked" = 1 ]; then echo "locked   $path"; kept locked; continue; fi
-    if [ "$branch" = - ]; then echo "detached $path (check by hand)"; kept detached; continue; fi
-    if [ -n "$(git -C "$path" status --porcelain)" ]; then echo "dirty    $path [$branch]"; kept dirty; continue; fi
-    read -r num state head owner <<<"$(pr_state "$branch")" || true
+    p=$(short "$path")
+    if [ ! -d "$path" ]; then note todo missing "$p: folder is gone, prune its entry"; continue; fi
+    if [ "$locked" = 1 ]; then note leave locked "$p"; continue; fi
+    if [ "$branch" = - ]; then note check detached "$p: no branch checked out"; continue; fi
+    if [ -n "$(git -C "$path" status --porcelain)" ]; then note check dirty "$p [$branch]: uncommitted changes"; continue; fi
+    if ! info=$(pr_state "$branch"); then note check error "$p [$branch]: GitHub lookup failed"; continue; fi
+    read -r num state head owner <<<"$info" || true
     # Same name is not enough: every local commit must be in the PR head.
     if [[ ${state:-} =~ ^(MERGED|CLOSED)$ ]] &&
        ! git -C "$path" merge-base --is-ancestor HEAD "$head" 2>/dev/null; then
-      echo "unsure   $path [$branch] PR #$num $state, local commits not in PR head (check by hand)"
-      kept unsure
+      note check unsure "$p [$branch] PR #$num ${state,,}: has commits not in the PR"
       continue
     fi
     case "${state:-}" in
@@ -157,18 +162,16 @@ worktrees() {
         kb=$(du -sk "$path" 2>/dev/null | cut -f1) || true
         kb=${kb:-0}
         if [ "$state" = MERGED ]; then
-          echo "merged   $path [$branch] PR #$num, $(human "$kb")"
+          note todo merged "$p [$branch] PR #$num, $(human "$kb"): remove worktree and branch"
         else
-          echo "closed   $path [$branch] PR #$num, $(human "$kb") (branch kept)"
+          note todo closed "$p [$branch] PR #$num, $(human "$kb"): remove worktree, keep branch"
         fi
         if run git -C "$main" worktree remove "$path"; then
-          n_wt=$((n_wt + 1)); kb_wt=$((kb_wt + kb)); prs_wt+=" #$num"
-          if [ "$state" = MERGED ] && run git -C "$main" branch -D "$branch"; then
-            n_br=$((n_br + 1)); prs_br+=" #$num"
-          fi
+          n_wt=$((n_wt + 1)); kb_wt=$((kb_wt + kb))
+          if [ "$state" = MERGED ] && run git -C "$main" branch -D "$branch"; then n_br=$((n_br + 1)); fi
         fi ;;
-      OPEN) echo "open     $path [$branch] PR #$num"; kept open ;;
-      *)    echo "no PR    $path [$branch]"; kept "no PR" ;;
+      OPEN) open_prs+=" #$num"; count[leave/open]=$((${count[leave/open]:-0} + 1)) ;;
+      *)    note check "no PR" "$p [$branch]" ;;
     esac
   done < <(git -C "$main" worktree list --porcelain | awk '
     /^worktree /{p=substr($0,10); b=""; l=0}
@@ -178,28 +181,101 @@ worktrees() {
     END{if(p!="") print p "\t" (b==""?"-":b) "\t" l}' | sort -u)
 }
 
-# kept TAG: count one worktree or branch kept for the reason TAG.
-kept() { keep[$1]=$((${keep[$1]:-0} + 1)); }
+# local_branches MAIN: delete local branches of merged PRs that no worktree
+# has checked out, when every local commit is in the PR head.
+local_branches() {
+  local main=$1 b wt info num state head owner
+  while IFS=$'\t' read -r b wt; do
+    [ -n "$wt" ] && continue
+    protected "$b" && continue
+    if ! info=$(pr_state "$b"); then note check error "branch $b: GitHub lookup failed"; continue; fi
+    read -r num state head owner <<<"$info" || true
+    [ "${state:-}" = MERGED ] || continue
+    if git -C "$main" merge-base --is-ancestor "refs/heads/$b" "$head" 2>/dev/null; then
+      note todo branch "$b PR #$num merged: delete branch"
+      if run git -C "$main" branch -D "$b"; then n_br=$((n_br + 1)); fi
+    else
+      note check branch "$b PR #$num merged: has commits not in the PR, kept"
+    fi
+  done < <(git -C "$main" for-each-ref refs/heads --format='%(refname:short)%09%(worktreepath)')
+}
+
+# remote_branches MAIN: print one delete command for origin branches of
+# your merged PRs, and list those of your closed PRs to check first.
+remote_branches() {
+  local main=$1 sha ref b info num state head owner merged=()
+  while read -r sha ref; do
+    b=${ref#refs/heads/}
+    protected "$b" && continue
+    if ! info=$(pr_state "$b"); then note check error "$b: GitHub lookup failed"; continue; fi
+    read -r num state head owner <<<"$info" || true
+    [ "${owner:-}" = "$me" ] && [ "$sha" = "${head:-}" ] || continue
+    case "${state:-}" in
+      MERGED) merged+=("$b"); n_merged=$((n_merged + 1)) ;;
+      CLOSED) note check closed "$b PR #$num: never merged, check it before you delete it"
+              n_closed=$((n_closed + 1)) ;;
+    esac
+  done < <(git -C "$main" ls-remote --heads origin 2>/dev/null)
+  if [ ${#merged[@]} -gt 0 ]; then
+    printf 'git -C %q push origin --delete' "$main"
+    printf ' \\\n  %q' "${merged[@]}"
+    echo
+  fi
+}
+
+# join ITEM...: print the items separated by ", ".
+join() { local IFS=,; local s="$*"; echo "${s//,/, }"; }
+
+# line LABEL TEXT: print one indented summary line.
+line() { printf '   %-7s %s\n' "$1" "$2"; }
 
 # summary: print what the run did (--apply) or would do (dry run).
 summary() {
-  local mode="dry run, nothing changed" rm="would remove" del="would delete" t list=""
-  if [ $apply -eq 1 ]; then mode="applied"; rm="removed"; del="deleted"; fi
+  local t n=0 items=()
+  local -A label=([dirty]=dirty ["no PR"]="no PR" [detached]=detached [unsure]=unsure
+                  [branch]="branch with extra commits" [error]="lookup failed"
+                  [open]="open PR" [locked]=locked)
   echo
   if [ $remote -eq 1 ]; then
-    echo "-- summary: $n_repos repos, --remote (commands only, nothing changed)"
-    echo "   to delete by hand: $((n_rm_merged + n_rm_closed)) origin branches ($n_rm_merged merged PRs, $n_rm_closed closed PRs)"
-    if [ "$n_rm_closed" -gt 0 ]; then echo "   closed PRs were never merged: check those branches first"; fi
-    return 0
+    echo "-- $(plural "$n_repos" repo repos), --remote: nothing changed"
+    if [ "$n_merged" -gt 0 ]; then
+      line delete "$(plural "$n_merged" "origin branch" "origin branches") of merged PRs: run the command above"
+    else
+      line delete nothing
+    fi
+    if [ "$n_closed" -gt 0 ]; then
+      line check "$(plural "$n_closed" "origin branch" "origin branches") of closed PRs, never merged"
+    fi
+  else
+    if [ $apply -eq 1 ]; then
+      echo "-- $(plural "$n_repos" repo repos), applied"
+    else
+      echo "-- $(plural "$n_repos" repo repos), dry run: nothing changed"
+    fi
+    if [ "$n_wt" -gt 0 ]; then items+=("$(plural "$n_wt" worktree worktrees) ($(human "$kb_wt"))"); fi
+    if [ "$n_br" -gt 0 ]; then items+=("$(plural "$n_br" branch branches)"); fi
+    if [ "${count[todo/missing]:-0}" -gt 0 ]; then items+=("$(plural "${count[todo/missing]}" "stale entry" "stale entries")"); fi
+    if [ ${#items[@]} -eq 0 ]; then items=(nothing); fi
+    if [ $apply -eq 1 ]; then line removed "$(join "${items[@]}")"; else line remove "$(join "${items[@]}")"; fi
+
+    items=()
+    for t in dirty "no PR" detached unsure branch error; do
+      if [ "${count[check/$t]:-0}" -gt 0 ]; then items+=("${count[check/$t]} ${label[$t]}"); n=$((n + count[check/$t])); fi
+    done
+    if [ "$n" -gt 0 ]; then line check "$n: $(join "${items[@]}")"; fi
+
+    items=() n=0
+    for t in open locked; do
+      if [ "${count[leave/$t]:-0}" -gt 0 ]; then items+=("$(plural "${count[leave/$t]}" "${label[$t]}" "${label[$t]}$([ "$t" = open ] && echo s)")"); n=$((n + count[leave/$t])); fi
+    done
+    if [ "$n" -gt 0 ]; then line leave "$n: $(join "${items[@]}")"; fi
   fi
-  echo "-- summary: $n_repos repos, $mode"
-  echo "   $rm $n_wt worktrees, $(human "$kb_wt")${prs_wt:+ (PRs$prs_wt)}"
-  echo "   $del $n_br local branches${prs_br:+ (PRs$prs_br)}"
-  for t in open "no PR" dirty detached unsure locked missing; do
-    if [ "${keep[$t]:-0}" -gt 0 ]; then list+="${list:+, }${keep[$t]} $t"; fi
-  done
-  echo "   kept: ${list:-nothing}"
-  if [ $apply -eq 0 ] && [ $((n_wt + n_br)) -gt 0 ]; then echo "   run again with --apply to do it"; fi
+  if [ "${count[check/error]:-0}" -gt 0 ]; then
+    echo "   warning: $(plural "${count[check/error]}" "GitHub lookup" "GitHub lookups") failed, those items were left alone"
+  fi
+  if [ $apply -eq 0 ] && [ $remote -eq 0 ] && [ $((n_wt + n_br + ${count[todo/missing]:-0})) -gt 0 ]; then
+    echo "   run with --apply to do it"
+  fi
   return 0
 }
 
@@ -229,10 +305,12 @@ for repo in "${repos[@]}"; do
       echo "skip     origin ${origin:-?} is not owned by $me"; continue
     fi
     remote_branches "$main"
+    flush
     continue
   fi
   worktrees "$main"
   run git -C "$main" worktree prune || true
   local_branches "$main"
+  flush
 done
 summary
