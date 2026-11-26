@@ -116,3 +116,21 @@ def test_last_runs_list_keeps_five_newest_first(tmp_path):
     items = [x for x in e[start:start + 6] if x.startswith("- ")]
     assert [x.split()[1] for x in items] == ["OK", "FAIL", "OK", "OK", "FAIL"]
     assert all(re.fullmatch(r"- (OK|FAIL) \[\d{4}-\d{2}-\d{2} \w{3} \d{2}:\d{2}\]", x) for x in items)
+
+
+def test_entry_links_the_units_scripts_and_config(tmp_path):
+    org = tmp_path / "work.org"
+    org.write_text(WORK)
+    body = "\n".join(entry(run(org, "success")))
+    root = SCRIPT.parents[3]
+    for rel in [
+        "local/.config/systemd/user/work-backup.service",
+        "local/.config/systemd/user/work-backup.timer",
+        "local/.local/bin/work-backup",
+        "local/.local/bin/work-backup-org",
+    ]:
+        target = str(root / rel).replace(str(Path.home()), "~", 1)
+        assert f"[[file:{target}][" in body
+        assert (root / rel).exists()
+    assert "[[file:~/.config/work-backup/env][" in body
+    assert "~journalctl --user -u work-backup" in body
