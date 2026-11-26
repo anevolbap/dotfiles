@@ -102,3 +102,14 @@ def test_child_headings_survive_a_run(tmp_path):
     after = run(org, "exit-code")
     assert "*** Notes\nRestore steps.\n* Projects\n" in after
     assert any(x.startswith("NEXT:") for x in entry(after))
+
+
+def test_last_runs_line_keeps_five_newest_first(tmp_path):
+    org = tmp_path / "work.org"
+    org.write_text(WORK)
+    for result in ["success", "exit-code", "success", "success", "timeout", "success"]:
+        run(org, result)
+    runs = [x for x in entry(org.read_text()) if x.startswith("Last runs: ")]
+    assert len(runs) == 1
+    items = runs[0].removeprefix("Last runs: ").split(", ")
+    assert [x.split()[0] for x in items] == ["OK", "FAIL", "OK", "OK", "FAIL"]
