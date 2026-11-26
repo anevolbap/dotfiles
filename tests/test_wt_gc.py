@@ -220,3 +220,71 @@ def test_own_pr_pushed_to_upstream_counts_locally_but_not_remotely(env, tmp_path
     assert f"open     {wt} [fix/w] PR #13" in env.wt_gc()
     env.prs((13, "MERGED", "fix/w", sha, "org", ME))
     assert "--delete" not in env.wt_gc("--remote")
+
+
+def summary(out):
+    """Return the summary block: the lines from "-- summary" to the end."""
+    lines = out.splitlines()
+    return lines[next(i for i, l in enumerate(lines) if l.startswith("-- summary")):]
+
+
+def test_dry_run_summary_counts_without_changing_anything(env, tmp_path):
+    sha_a = env.branch("feat/a", push=False)
+    wt = tmp_path / "wt-a"
+    env.git("worktree", "add", "-q", str(wt), "feat/a")
+    (wt / "blob").write_bytes(b"x" * 2_000_000)
+    env.git("-C", str(wt), "config", "core.excludesFile", str(tmp_path / "ignore"))
+    (tmp_path / "ignore").write_text("blob\n")
+    sha_b = env.branch("feat/b", push=False)
+    env.branch("feat/c", push=False)
+    wt_c = tmp_path / "wt-c"
+    env.git("worktree", "add", "-q", str(wt_c), "feat/c")
+    env.prs((1, "MERGED", "feat/a", sha_a, ME), (2, "MERGED", "feat/b", sha_b, ME))
+
+    block = summary(env.wt_gc())
+    assert block[0] == "-- summary: 1 repos, dry run, nothing changed"
+    assert block[1].startswith("   would remove 1 worktrees, ")
+    assert block[1].endswith("(PRs #1)")
+    assert "1.9MB" in block[1] or "2.0MB" in block[1]
+    assert block[2] == "   would delete 2 local branches (PRs #1 #2)"
+    assert block[3] == "   kept: 1 no PR"
+    assert block[4] == "   run again with --apply to do it"
+    assert wt.is_dir()
+    assert env.git("branch", "--list", "feat/b") != ""
+
+
+def test_apply_summary_reports_what_was_done(env, tmp_path):
+    sha = env.branch("feat/a", push=False)
+    wt = tmp_path / "wt-a"
+    env.git("worktree", "add", "-q", str(wt), "feat/a")
+    env.prs((1, "MERGED", "feat/a", sha, ME))
+    block = summary(env.wt_gc("--apply"))
+    assert block[0] == "-- summary: 1 repos, applied"
+    assert block[1].startswith("   removed 1 worktrees, ")
+    assert block[2] == "   deleted 1 local branches (PRs #1)"
+    assert block[3] == "   kept: nothing"
+
+
+def test_remote_summary_counts_merged_and_closed(env):
+    sha_a = env.branch("feat/a")
+    sha_b = env.branch("feat/b")
+    env.prs((1, "MERGED", "feat/a", sha_a, ME), (2, "CLOSED", "feat/b", sha_b, ME))
+    block = summary(env.wt_gc("--remote"))
+    assert block[1] == "   to delete by hand: 2 origin branches (1 merged PRs, 1 closed PRs)"
+    assert block[2] == "   closed PRs were never merged: check those branches first"
+
+
+def test_wt_gc_org_ignores_summary(env, tmp_path):
+    env.branch("feat/c", push=False)
+    wt = tmp_path / "wt-c"
+    env.git("worktree", "add", "-q", str(wt), "feat/c")
+    out = env.wt_gc()
+    org = SCRIPT.with_name("wt-gc-org")
+    files = {k: tmp_path / f"{k}.org" for k in ("TASKS_ORG", "WORK_ORG")}
+    for f in files.values():
+        f.write_text("* Tasks to be reviewed\n* Inbox\n")
+    subprocess.run([str(org)], input=out, text=True, check=True, capture_output=True,
+                   env={**os.environ, **{k: str(v) for k, v in files.items()}})
+    text = files["TASKS_ORG"].read_text()
+    assert text.count("- [ ] ") == 1
+    assert "no PR" in text and "kept:" not in text and "would remove" not in text

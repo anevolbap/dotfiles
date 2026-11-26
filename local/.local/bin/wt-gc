@@ -31,6 +31,9 @@
 #
 # Output lines start with a fixed tag (merged, closed, open, no PR, unsure,
 # dirty, detached, locked, missing, branch, skip). wt-gc-org reads these tags.
+# A summary block ends every run: worktrees removed and the disk space they
+# use, local branches deleted with their PRs, and what was kept and why.
+# Its lines start with "--" or spaces, so wt-gc-org ignores them.
 set -euo pipefail
 
 apply=0
@@ -54,8 +57,21 @@ if [ -z "$me" ]; then echo "wt-gc: cannot read GitHub login (gh api user)" >&2; 
 base=""            # OWNER/REPO where PRs live
 upstream_heads=""  # branch names on upstream, one per line
 
-# run CMD...: run CMD with --apply, else print it.
-run() { if [ $apply -eq 1 ]; then "$@" || echo "  failed: $*"; else echo "  would run: $*"; fi; }
+# Totals for the summary, over all repos.
+n_repos=0
+n_wt=0 kb_wt=0 prs_wt=""   # worktrees removed, their size in KiB, " #N" list
+n_br=0 prs_br=""           # local branches deleted, " #N" list
+n_rm_merged=0 n_rm_closed=0  # --remote: origin branches listed
+declare -A keep            # tag -> worktrees or branches kept
+
+# run CMD...: run CMD with --apply, else print it. Fails when CMD fails.
+run() {
+  if [ $apply -eq 0 ]; then echo "  would run: $*"; return 0; fi
+  "$@" || { echo "  failed: $*"; return 1; }
+}
+
+# human KIB: print a size in KiB as 512KB, 1.2GB and so on.
+human() { numfmt --to=iec --suffix=B --from-unit=1024 "$1"; }
 
 # repo_slug REPO REMOTE: print OWNER/REPO of a GitHub remote, or fail.
 # Reads the configured URL, so url.*.insteadOf rewrites do not change it.
@@ -89,7 +105,6 @@ protected() {
 # has checked out, when every local commit is in the PR head.
 local_branches() {
   local main=$1 b wt num state head owner
-  git -C "$main" for-each-ref refs/heads --format='%(refname:short)%09%(worktreepath)' |
   while IFS=$'\t' read -r b wt; do
     [ -n "$wt" ] && continue
     protected "$b" && continue
@@ -97,62 +112,95 @@ local_branches() {
     [ "${state:-}" = MERGED ] || continue
     if git -C "$main" merge-base --is-ancestor "refs/heads/$b" "$head" 2>/dev/null; then
       echo "branch   [$b] PR #$num MERGED"
-      run git -C "$main" branch -D "$b"
+      if run git -C "$main" branch -D "$b"; then n_br=$((n_br + 1)); prs_br+=" #$num"; fi
     else
       echo "branch   [$b] PR #$num MERGED, local commits not in PR head (kept)"
+      kept unsure
     fi
-  done
+  done < <(git -C "$main" for-each-ref refs/heads --format='%(refname:short)%09%(worktreepath)')
 }
 
 # remote_branches MAIN: print delete commands for origin branches of your
 # merged or closed PRs that still point at the PR head.
 remote_branches() {
   local main=$1 sha ref b num state head owner
-  git -C "$main" ls-remote --heads origin 2>/dev/null |
   while read -r sha ref; do
     b=${ref#refs/heads/}
     protected "$b" && continue
     read -r num state head owner <<<"$(pr_state "$b")" || true
     if [[ ${state:-} =~ ^(MERGED|CLOSED)$ ]] && [ "${owner:-}" = "$me" ] && [ "$sha" = "$head" ]; then
       echo "git -C $main push origin --delete $b   # PR #$num $state"
+      if [ "$state" = MERGED ]; then n_rm_merged=$((n_rm_merged + 1)); else n_rm_closed=$((n_rm_closed + 1)); fi
     fi
-  done
+  done < <(git -C "$main" ls-remote --heads origin 2>/dev/null)
 }
 
 # worktrees MAIN: remove linked worktrees whose PR is merged or closed.
 worktrees() {
-  local main=$1 path branch locked num state head owner
-  git -C "$main" worktree list --porcelain | awk '
-    /^worktree /{p=substr($0,10); b=""; l=0}
-    /^branch /{b=substr($0,8); sub("refs/heads/","",b)}
-    /^locked/{l=1}
-    /^$/{print p "\t" (b==""?"-":b) "\t" l}
-    END{if(p!="") print p "\t" (b==""?"-":b) "\t" l}' | sort -u |
+  local main=$1 path branch locked num state head owner kb
   while IFS=$'\t' read -r path branch locked; do
     [ "$path" = "$main" ] && continue
-    if [ ! -d "$path" ]; then echo "missing  $path (git worktree prune clears it)"; continue; fi
-    if [ "$locked" = 1 ]; then echo "locked   $path"; continue; fi
-    if [ "$branch" = - ]; then echo "detached $path (check by hand)"; continue; fi
-    if [ -n "$(git -C "$path" status --porcelain)" ]; then echo "dirty    $path [$branch]"; continue; fi
+    if [ ! -d "$path" ]; then echo "missing  $path (git worktree prune clears it)"; kept missing; continue; fi
+    if [ "$locked" = 1 ]; then echo "locked   $path"; kept locked; continue; fi
+    if [ "$branch" = - ]; then echo "detached $path (check by hand)"; kept detached; continue; fi
+    if [ -n "$(git -C "$path" status --porcelain)" ]; then echo "dirty    $path [$branch]"; kept dirty; continue; fi
     read -r num state head owner <<<"$(pr_state "$branch")" || true
     # Same name is not enough: every local commit must be in the PR head.
     if [[ ${state:-} =~ ^(MERGED|CLOSED)$ ]] &&
        ! git -C "$path" merge-base --is-ancestor HEAD "$head" 2>/dev/null; then
       echo "unsure   $path [$branch] PR #$num $state, local commits not in PR head (check by hand)"
+      kept unsure
       continue
     fi
     case "${state:-}" in
-      MERGED)
-        echo "merged   $path [$branch] PR #$num"
-        run git -C "$main" worktree remove "$path"
-        run git -C "$main" branch -D "$branch" ;;
-      CLOSED)
-        echo "closed   $path [$branch] PR #$num (branch kept)"
-        run git -C "$main" worktree remove "$path" ;;
-      OPEN) echo "open     $path [$branch] PR #$num" ;;
-      *)    echo "no PR    $path [$branch]" ;;
+      MERGED|CLOSED)
+        kb=$(du -sk "$path" 2>/dev/null | cut -f1) || true
+        kb=${kb:-0}
+        if [ "$state" = MERGED ]; then
+          echo "merged   $path [$branch] PR #$num, $(human "$kb")"
+        else
+          echo "closed   $path [$branch] PR #$num, $(human "$kb") (branch kept)"
+        fi
+        if run git -C "$main" worktree remove "$path"; then
+          n_wt=$((n_wt + 1)); kb_wt=$((kb_wt + kb)); prs_wt+=" #$num"
+          if [ "$state" = MERGED ] && run git -C "$main" branch -D "$branch"; then
+            n_br=$((n_br + 1)); prs_br+=" #$num"
+          fi
+        fi ;;
+      OPEN) echo "open     $path [$branch] PR #$num"; kept open ;;
+      *)    echo "no PR    $path [$branch]"; kept "no PR" ;;
     esac
+  done < <(git -C "$main" worktree list --porcelain | awk '
+    /^worktree /{p=substr($0,10); b=""; l=0}
+    /^branch /{b=substr($0,8); sub("refs/heads/","",b)}
+    /^locked/{l=1}
+    /^$/{print p "\t" (b==""?"-":b) "\t" l}
+    END{if(p!="") print p "\t" (b==""?"-":b) "\t" l}' | sort -u)
+}
+
+# kept TAG: count one worktree or branch kept for the reason TAG.
+kept() { keep[$1]=$((${keep[$1]:-0} + 1)); }
+
+# summary: print what the run did (--apply) or would do (dry run).
+summary() {
+  local mode="dry run, nothing changed" rm="would remove" del="would delete" t list=""
+  if [ $apply -eq 1 ]; then mode="applied"; rm="removed"; del="deleted"; fi
+  echo
+  if [ $remote -eq 1 ]; then
+    echo "-- summary: $n_repos repos, --remote (commands only, nothing changed)"
+    echo "   to delete by hand: $((n_rm_merged + n_rm_closed)) origin branches ($n_rm_merged merged PRs, $n_rm_closed closed PRs)"
+    if [ "$n_rm_closed" -gt 0 ]; then echo "   closed PRs were never merged: check those branches first"; fi
+    return 0
+  fi
+  echo "-- summary: $n_repos repos, $mode"
+  echo "   $rm $n_wt worktrees, $(human "$kb_wt")${prs_wt:+ (PRs$prs_wt)}"
+  echo "   $del $n_br local branches${prs_br:+ (PRs$prs_br)}"
+  for t in open "no PR" dirty detached unsure locked missing; do
+    if [ "${keep[$t]:-0}" -gt 0 ]; then list+="${list:+, }${keep[$t]} $t"; fi
   done
+  echo "   kept: ${list:-nothing}"
+  if [ $apply -eq 0 ] && [ $((n_wt + n_br)) -gt 0 ]; then echo "   run again with --apply to do it"; fi
+  return 0
 }
 
 declare -A seen
@@ -161,6 +209,7 @@ for repo in "${repos[@]}"; do
   main=$(git -C "$repo" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p') || true
   [ -z "$main" ] || [ -n "${seen[$main]:-}" ] && continue
   seen[$main]=1
+  n_repos=$((n_repos + 1))
   echo "== $main"
 
   if ! base=$(repo_slug "$main" upstream || repo_slug "$main" origin); then
@@ -183,6 +232,7 @@ for repo in "${repos[@]}"; do
     continue
   fi
   worktrees "$main"
-  run git -C "$main" worktree prune
+  run git -C "$main" worktree prune || true
   local_branches "$main"
 done
+summary
