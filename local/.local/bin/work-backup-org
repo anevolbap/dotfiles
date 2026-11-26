@@ -91,6 +91,7 @@ def build(stars, scheduled, last_ok, runs, result, now):
         lines.append(f":LAST_REPEAT: {last_ok}")
     lines += [MARK, ":END:", ""]
     lines.append("Daily backup of ~~/Documents/work~ to GCS (work-backup.timer, 19:00).")
+    lines.append("Written by ~work-backup-org~ after each run. Edit the subheadings, not this text.")
     lines += ["", *LINKS, "", RUNS, *runs]
     if result != "success":
         error = last_error()
