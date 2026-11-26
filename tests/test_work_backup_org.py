@@ -134,3 +134,10 @@ def test_entry_links_the_units_scripts_and_config(tmp_path):
         assert (root / rel).exists()
     assert "[[file:~/.config/work-backup/env][" in body
     assert "~journalctl --user -u work-backup" in body
+
+
+def test_entry_says_its_body_is_generated(tmp_path):
+    org = tmp_path / "work.org"
+    org.write_text(WORK)
+    e = entry(run(org, "success"))
+    assert any("Edit the subheadings" in x for x in e)
