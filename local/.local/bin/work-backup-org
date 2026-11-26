@@ -35,6 +35,25 @@ KEEP_RUNS = 5
 HARMLESS = "parallel composite upload"
 
 
+def link(rel, name):
+    """Org link to a file in this dotfiles checkout (the source, not the stow link)."""
+    root = Path(__file__).resolve().parents[3]
+    return f"[[file:{str(root / rel).replace(HOME, '~', 1)}][{name}]]"
+
+
+UNITS = "local/.config/systemd/user/"
+LINKS = [
+    "Links:",
+    f"- Units: {link(UNITS + 'work-backup.service', 'work-backup.service')}, "
+    f"{link(UNITS + 'work-backup.timer', 'work-backup.timer')}",
+    f"- Scripts: {link('local/.local/bin/work-backup', 'work-backup')}, "
+    f"{link('local/.local/bin/work-backup-org', 'work-backup-org')}",
+    "- Bucket path: [[file:~/.config/work-backup/env][work-backup/env]]",
+    "- Logs: ~journalctl --user -u work-backup -n 50~",
+    "- Timer: ~systemctl --user list-timers work-backup.timer~",
+]
+
+
 def find_entry(lines):
     """Return (start, end) of the marked entry's own text, or None.
 
@@ -72,7 +91,7 @@ def build(stars, scheduled, last_ok, runs, result, now):
         lines.append(f":LAST_REPEAT: {last_ok}")
     lines += [MARK, ":END:", ""]
     lines.append("Daily backup of ~~/Documents/work~ to GCS (work-backup.timer, 19:00).")
-    lines += ["", RUNS, *runs]
+    lines += ["", *LINKS, "", RUNS, *runs]
     if result != "success":
         error = last_error()
         lines.append("")
