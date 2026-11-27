@@ -16,7 +16,17 @@ So every tracked entry needs an open TODO keyword and a `NEXT:` line. An entry w
 - Anything else (a loose task, something to read, try or check later): `~/Documents/org/tasks.org`, as a child of `* Tasks to be reviewed`, appended at the end.
 - Do not write to `claude-sessions.org`. It is generated and rewritten wholesale.
 
-Before adding, search for an existing entry (`rg -n '<issue number|title words>' ~/Documents/org/projects.org ~/Documents/org/tasks.org`). Update it instead of adding a duplicate.
+Before adding, search for an existing entry (`rg -n '<slug|issue number|title words>' ~/Documents/org/projects.org ~/Documents/work/org/work.org ~/Documents/org/tasks.org`). Update it instead of adding a duplicate.
+
+## Slugs
+
+Every projects.org and work.org entry for a PR or issue has a `:SLUG:`, the name of the piece of work. Sessions, `/resume-entry` and later automation find the entry by it.
+
+- 2 to 5 lowercase words joined by hyphens, named after what the work does (`reject-duplicate-dates`). No issue or PR numbers: those live in `:ISSUE:` and `:PR:`.
+- Unique across projects.org and work.org. Check with `rg -n ':SLUG: <slug>$' ~/Documents/org/projects.org ~/Documents/work/org/work.org`.
+- It never changes, even when the issue becomes a PR or the heading title changes.
+- A follow-up (a new issue or PR that comes out of this work) always gets its own entry with its own slug and `:PARENT: <parent slug>`. Do not fold it into the parent entry. Add a `Done:` bullet in the parent that names the follow-up slug.
+- Name the session after the slug: suggest `/rename <slug>` when an entry is created or resumed.
 
 ## Keywords
 
@@ -30,6 +40,7 @@ projects.org, for a PR or issue:
 ```org
 ** ONGOING [[https://github.com/O/R/pull/N][PR #N]] - Title :tag1:tag2:
 :PROPERTIES:
+:SLUG: short-kebab-name
 :PR: https://github.com/O/R/pull/N
 :BRANCH: fix/N-short-name
 :SESSION: <session id>
@@ -59,7 +70,7 @@ projects.org layout (the file opens with `#+STARTUP: overview`): the entry's own
 - New facts are appended at the end of Context's `Done:` log as dated bullets (the log is oldest first). When you update an entry, refresh the summary if it no longer says where things stand.
 - `Context` sub-headings are excluded from refile targets (`ao/refile-target-p` in dotfiles `org-config.el`).
 
-Use `[[url][Issue #N]]` and an `:ISSUE:` property for issues. Personal work with no URL uses a plain `** STATE Title :tags:`. Bullets that reference issues use `[[url][#N]]`.
+Use `[[url][Issue #N]]` and an `:ISSUE:` property for issues. A follow-up adds `:PARENT: <parent slug>` to the drawer. Personal work with no URL uses a plain `** STATE Title :tags:`. Bullets that reference issues use `[[url][#N]]`.
 
 tasks.org:
 
