@@ -9,7 +9,7 @@ Assess whether a GitHub issue is worth picking up. Stop before implementation.
 Argument: `owner/repo#NUM` or just `NUM` if the issue lives in the current repo's origin.
 
 Steps:
-1. Fetch the issue: `gh issue view <NUM> --repo <owner>/<repo>`.
+1. Fetch the issue: `gh issue view <NUM> --repo <owner>/<repo> --json title,body,state,assignees,labels,milestone`. Plain `gh issue view` fails on the Projects classic deprecation; `--json` or `gh api repos/<owner>/<repo>/issues/<NUM>` works.
 2. Suggest that I rename the session to label its focus: `/rename issue-<NUM>`.
 3. Check for existing PRs that reference it: `gh pr list --repo <owner>/<repo> --search "<NUM>" --state all`. Also scan the issue's linked PRs, timeline, and assignees for partial work or claimed status.
 4. If claimed or in progress, stop and report. Do not proceed to step 5. Also check local claims: `git worktree list` for a branch named after the issue. If one exists, report its state (`git -C <path> status --short`, `git -C <path> log -1 --format=%cr`) and ask before going on. A tracker `:SESSION:` other than `$CLAUDE_CODE_SESSION_ID` is not a reason to stop (the ID does not show whether that session still runs), but mention it.

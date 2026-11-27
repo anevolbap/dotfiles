@@ -12,7 +12,7 @@ Steps:
    - Concise, no em-dashes, no unsolicited @mentions, no pedantic asides.
    - Commits split logically.
    - References cited if any (papers, issues, prior PRs).
-4. Check CI: `gh pr checks` if a PR is open, otherwise run the local test and lint commands the repo uses.
+4. Check CI: `gh pr checks` if a PR is open. To wait, use `gh pr checks --required --watch`, not `--fail-fast` (coverage bots report failure early). Otherwise otherwise run the local test and lint commands the repo uses.
 5. Verify any upstream claim (docstring, behavior, bug) against the current source of the dependency before asserting it in the PR.
 6. Report findings in prose: what a reviewer would push back on, what is missing, what to fix. Order by severity. Follow `~/.claude/oss-contributions.md`: only defects, gaps and suggestions, no praise for correct parts.
 7. Do not flip the PR to ready-for-review until I sign off on the remediation.
