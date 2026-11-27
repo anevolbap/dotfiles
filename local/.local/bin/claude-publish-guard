@@ -11,6 +11,11 @@ not by what it is:
   gh api calls that write) to a repository not owned by OWNERS: ask me first.
 - anything it cannot parse that looks like a publish: ask me first.
 
+Routine steps on a PR I authored pass even in someone else's repository:
+`gh pr ready <N>`, a review-thread reply whose body is only "Done in <sha>.",
+and a re-request of review from someone who already reviewed the PR. The
+author and reviewers are looked up with `gh api`; if that fails, it asks.
+
 Without -R, gh picks its target from the clone, and in a fork clone
 `gh pr create` targets the parent. So a clone with any remote outside OWNERS
 counts as someone else's repository for gh writes.
@@ -38,6 +43,7 @@ GH_WRITES = {
 
 GITHUB_RE = re.compile(r"github\.com[:/]+([^/\s]+)/([^/\s]+?)(?:\.git)?(?:/|$)")
 OPERATORS = {"&&", "||", ";", "|", "&", "\n"}
+DONE_REPLY_RE = re.compile(r"(?:Done|Fixed) in [0-9a-f]{7,40}\.?")
 
 
 def owner_of(url):
@@ -144,8 +150,10 @@ def check_gh(cwd, args):
     if not args:
         return None
     if args[0] == "api":
-        return check_gh_api(args[1:])
+        return check_gh_api(cwd, args[1:])
     if len(args) < 2 or args[1] not in GH_WRITES.get(args[0], ()):
+        return None
+    if args[:2] == ["pr", "ready"] and routine_ready(cwd, args[2:]):
         return None
     owners = gh_target_owners(cwd, args[2:])
     mine = owners <= OWNERS if owners is not None else clone_is_mine(cwd)
@@ -155,8 +163,9 @@ def check_gh(cwd, args):
     return f"gh {args[0]} {args[1]} writes to {target}, outside my repositories. Approve?"
 
 
-def check_gh_api(args):
+def check_gh_api(cwd, args):
     method, has_fields, path, skip = None, False, None, False
+    fields = []
     for i, a in enumerate(args):
         if skip:
             skip = False
@@ -167,6 +176,7 @@ def check_gh_api(args):
             method = a.split("=", 1)[1].upper()
         elif a in ("-f", "-F", "--field", "--raw-field", "--input"):
             has_fields, skip = True, True
+            fields.append((a, args[i + 1] if i + 1 < len(args) else ""))
         elif not a.startswith("-") and path is None:
             path = a
     if path == "graphql":
@@ -179,7 +189,68 @@ def check_gh_api(args):
     m = re.match(r"^/?repos/([^/]+)/", path or "")
     if m and m.group(1) in OWNERS:
         return None
+    if (method or "POST") == "POST" and routine_api(cwd, path or "", fields):
+        return None
     return f"gh api {method or 'POST'} {path} writes outside my repositories. Approve?"
+
+
+def gh_api_lines(cwd, path, jq):
+    """Output lines of a read-only `gh api` call, or None if it fails."""
+    try:
+        r = subprocess.run(["gh", "api", path, "--paginate", "--jq", jq], cwd=cwd,
+                           capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.split() if r.returncode == 0 else None
+
+
+def my_pr(cwd, repo, number):
+    author = gh_api_lines(cwd, f"repos/{repo}/pulls/{number}", ".user.login")
+    return author is not None and len(author) == 1 and author[0] in OWNERS
+
+
+def routine_ready(cwd, args):
+    """`gh pr ready <N> [-R owner/repo]` on a PR I authored."""
+    number, repo, rest = None, "{owner}/{repo}", list(args)
+    while rest:
+        a = rest.pop(0)
+        if a in ("-R", "--repo") and rest:
+            repo = rest.pop(0)
+        elif a.startswith("--repo="):
+            repo = a.split("=", 1)[1]
+        elif a.isdigit() and number is None:
+            number = a
+        else:
+            return False
+    return number is not None and my_pr(cwd, repo, number)
+
+
+def routine_api(cwd, path, fields):
+    """A templated thread reply or a review re-request, on a PR I authored."""
+    m = re.fullmatch(r"/?repos/([^/]+/[^/]+)/pulls/(\d+)/(comments/\d+/replies|requested_reviewers)",
+                     path)
+    if not m or not fields:
+        return False
+    repo, number, kind = m.groups()
+    pairs = []
+    for flag, value in fields:
+        if flag == "--input" or "=" not in value:
+            return False
+        key, val = value.split("=", 1)
+        if flag in ("-F", "--field") and val.startswith("@"):
+            return False
+        pairs.append((key, val))
+    if kind == "requested_reviewers":
+        logins = {v for k, v in pairs if k == "reviewers[]"}
+        if not logins or len(logins) != len(pairs):
+            return False
+        if not my_pr(cwd, repo, number):
+            return False
+        reviewed = gh_api_lines(cwd, f"repos/{repo}/pulls/{number}/reviews", ".[].user.login")
+        return reviewed is not None and logins <= set(reviewed)
+    if len(pairs) != 1 or pairs[0][0] != "body" or not DONE_REPLY_RE.fullmatch(pairs[0][1]):
+        return False
+    return my_pr(cwd, repo, number)
 
 
 def decide(command, cwd):

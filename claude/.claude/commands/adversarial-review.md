@@ -15,4 +15,4 @@ Steps:
 4. Check CI: `gh pr checks` if a PR is open. To wait, use `gh pr checks --required --watch`, not `--fail-fast` (coverage bots report failure early). Otherwise otherwise run the local test and lint commands the repo uses.
 5. Verify any upstream claim (docstring, behavior, bug) against the current source of the dependency before asserting it in the PR.
 6. Report findings in prose: what a reviewer would push back on, what is missing, what to fix. Order by severity. Follow `~/.claude/oss-contributions.md`: only defects, gaps and suggestions, no praise for correct parts.
-7. Do not flip the PR to ready-for-review until I sign off on the remediation.
+7. Fix the clear findings on the branch and run the review again. Ask me only when a fix needs a design choice or grows the PR's scope. When no Blocker or Major finding is left and `gh pr checks <N> --required` is green, flip with `gh pr ready <N>` without asking.

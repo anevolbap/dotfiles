@@ -8,6 +8,7 @@ repositories whose remotes are never contacted.
 """
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -42,10 +43,11 @@ def oss(tmp_path):
     return make_repo(tmp_path / "oss", origin=FORK, upstream=UPSTREAM)
 
 
-def run_hook(command, cwd):
+def run_hook(command, cwd, env=None):
     payload = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(cwd)}
     return subprocess.run(
-        ["python3", str(HOOK)], input=json.dumps(payload), capture_output=True, text=True
+        ["python3", str(HOOK)], input=json.dumps(payload), capture_output=True, text=True,
+        env=env,
     )
 
 
@@ -191,3 +193,84 @@ def test_non_bash_payload_passes(own):
     result = subprocess.run(["python3", str(HOOK)], input=json.dumps(payload),
                             capture_output=True, text=True)
     assert verdict(result) == "pass"
+
+
+# Routine actions on my own PRs in someone else's repository
+
+
+FAKE_GH = """#!/usr/bin/env python3
+import os, sys
+args = sys.argv[1:]
+if os.environ.get("FAKE_GH_FAIL") or args[:1] != ["api"]:
+    sys.exit(1)
+path = args[1]
+if path.endswith("/reviews"):
+    print(os.environ.get("FAKE_REVIEWERS", "").replace(",", "\\n"))
+else:
+    print(os.environ.get("FAKE_AUTHOR", ""))
+"""
+
+
+@pytest.fixture
+def gh_env(tmp_path):
+    """Env with a fake gh on PATH; set FAKE_AUTHOR, FAKE_REVIEWERS, FAKE_GH_FAIL."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "gh"
+    fake.write_text(FAKE_GH)
+    fake.chmod(0o755)
+    env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}",
+               FAKE_AUTHOR="anevolbap", FAKE_REVIEWERS="maintainer")
+    return env
+
+
+REPLIES = "repos/example-org/GadgetPy/pulls/7/comments/99/replies"
+REVIEWERS = "repos/example-org/GadgetPy/pulls/7/requested_reviewers"
+
+
+def test_ready_on_my_pr_passes(oss, gh_env):
+    assert verdict(run_hook("gh pr ready 7", oss, gh_env)) == "pass"
+    assert verdict(run_hook("gh pr ready 7 -R example-org/GadgetPy", oss, gh_env)) == "pass"
+
+
+def test_ready_on_someone_elses_pr_asks(oss, gh_env):
+    gh_env["FAKE_AUTHOR"] = "someone"
+    assert verdict(run_hook("gh pr ready 7", oss, gh_env)) == "ask"
+
+
+def test_ready_asks_when_the_author_lookup_fails(oss, gh_env):
+    gh_env["FAKE_GH_FAIL"] = "1"
+    assert verdict(run_hook("gh pr ready 7", oss, gh_env)) == "ask"
+
+
+def test_ready_with_other_arguments_asks(oss, gh_env):
+    assert verdict(run_hook("gh pr ready 7 --undo", oss, gh_env)) == "ask"
+    assert verdict(run_hook("gh pr ready", oss, gh_env)) == "ask"
+
+
+def test_done_reply_on_my_pr_passes(own, gh_env):
+    cmd = f"gh api {REPLIES} -f body='Done in 1a2b3c4.'"
+    assert verdict(run_hook(cmd, own, gh_env)) == "pass"
+
+
+def test_other_replies_ask(own, gh_env):
+    for body in ("-f body='Done in 1a2b3c4, and also renamed x.'",
+                 "-F body=@reply.md",
+                 "-f body='Done in 1a2b3c4.' -f extra=1"):
+        assert verdict(run_hook(f"gh api {REPLIES} {body}", own, gh_env)) == "ask", body
+
+
+def test_done_reply_on_someone_elses_pr_asks(own, gh_env):
+    gh_env["FAKE_AUTHOR"] = "someone"
+    cmd = f"gh api {REPLIES} -f body='Done in 1a2b3c4.'"
+    assert verdict(run_hook(cmd, own, gh_env)) == "ask"
+
+
+def test_rerequest_from_past_reviewer_passes(own, gh_env):
+    cmd = f"gh api -X POST {REVIEWERS} -f 'reviewers[]=maintainer'"
+    assert verdict(run_hook(cmd, own, gh_env)) == "pass"
+
+
+def test_request_from_new_reviewer_asks(own, gh_env):
+    cmd = f"gh api -X POST {REVIEWERS} -f 'reviewers[]=maintainer' -f 'reviewers[]=newcomer'"
+    assert verdict(run_hook(cmd, own, gh_env)) == "ask"
