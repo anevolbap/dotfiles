@@ -17,6 +17,12 @@ existing style wins even where you would do it differently. Remove imports and
 helpers your change made unused; mention unrelated dead code rather than
 deleting it.
 
+Large mechanical replacements (a regex or sed run over many files) go in
+batches of about 10 files. After each batch, read only that batch's
+`git diff` as if you wanted to reject it, and list every site where the
+replacement changes meaning or was not a true match. Revert those sites,
+then run the tests with `set -o pipefail` before you commit the batch.
+
 Verification means running something. Say what you ran and what it showed. A
 `-k` filter can silently deselect integration tests, so run the unfiltered set
 before claiming the suite is green.
