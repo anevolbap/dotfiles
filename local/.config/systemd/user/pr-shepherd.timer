@@ -1,0 +1,11 @@
+[Unit]
+Description=Check tracked PRs for new reviews, CI results and merges every 20 minutes
+
+[Timer]
+OnCalendar=*:0/20
+# A laptop asleep at run time skips the run. Persistent runs it once as soon
+# as the machine is back.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

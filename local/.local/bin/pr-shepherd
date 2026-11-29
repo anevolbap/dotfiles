@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""pr-shepherd: notice when a tracked PR changes and name the entry to resume.
+
+Reads open entries (TODO, ONGOING, PAUSED) that have a :SLUG: and a GitHub
+:PR: in projects.org and work.org. For each PR it fetches over the REST API:
+the state (open, merged, closed), draft, the CI result of the head commit, and
+the number of reviews and comments by people other than me. It compares them
+with the last run, kept in ~/.local/state/pr-shepherd/seen.json, and prints
+one line per PR that changed:
+
+    would run /resume-entry <slug>: CI failure, 1 new review (CHANGES_REQUESTED)
+
+Dry run only: it never starts Claude and never writes the org files.
+
+What counts as a change: merged, closed, reopened, draft flipped, CI turned
+failure or success, new reviews, new comments. CI going to pending is stored
+but not reported. Codecov checks are ignored, since they report failure
+before the run ends. The first time a PR is seen only records it. A PR that
+cannot be fetched is reported and keeps its last state. A PR already seen as
+merged is not fetched again. PRs are fetched in parallel.
+
+PR_SHEPHERD_ORG_FILES (colon-separated) and PR_SHEPHERD_STATE override the
+inputs (tests). Output goes to the journal: journalctl --user -u pr-shepherd
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+HOME = os.path.expanduser("~")
+ORG_FILES = os.environ.get(
+    "PR_SHEPHERD_ORG_FILES",
+    f"{HOME}/Documents/org/projects.org:{HOME}/Documents/work/org/work.org",
+).split(":")
+STATE = os.environ.get("PR_SHEPHERD_STATE", f"{HOME}/.local/state/pr-shepherd/seen.json")
+
+OPEN_RE = re.compile(r"^\*+ (TODO|ONGOING|PAUSED) ")
+PR_RE = re.compile(r"github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)")
+FAILED = {"failure", "timed_out", "cancelled", "action_required", "error"}
+
+
+def open_entries(paths):
+    """(slug, repo, number) for open entries with a :SLUG: and a GitHub :PR:."""
+    found = []
+    for path in paths:
+        try:
+            lines = open(path).read().split("\n")
+        except OSError:
+            continue
+        props, is_open = {}, False
+        for line in lines + ["* end"]:
+            if re.match(r"^\*+ ", line):
+                m = PR_RE.search(props.get("PR", ""))
+                if is_open and props.get("SLUG") and m:
+                    found.append((props["SLUG"], m.group(1), m.group(2)))
+                props, is_open = {}, bool(OPEN_RE.match(line))
+                continue
+            m = re.match(r"^\s*:(SLUG|PR):\s*(\S+)", line)
+            if m and m.group(1) not in props:
+                props[m.group(1)] = m.group(2)
+    return found
+
+
+def gh(path, jq):
+    r = subprocess.run(["gh", "api", path, "--paginate", "--jq", jq],
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip().splitlines()[-1] if r.stderr.strip() else path)
+    return [line for line in r.stdout.split("\n") if line]
+
+
+def ci_result(repo, sha):
+    states = []
+    for row in gh(f"repos/{repo}/commits/{sha}/check-runs?per_page=100",
+                  '.check_runs[] | [.name, .status, .conclusion // ""] | @tsv'):
+        name, status, conclusion = (row.split("\t") + ["", ""])[:3]
+        if "codecov" not in name.lower():
+            states.append(conclusion if status == "completed" else "pending")
+    for row in gh(f"repos/{repo}/commits/{sha}/status", ".statuses[] | [.context, .state] | @tsv"):
+        context, state = (row.split("\t") + [""])[:2]
+        if "codecov" not in context.lower():
+            states.append(state)
+    if any(s in FAILED for s in states):
+        return "failure"
+    if any(s == "pending" for s in states):
+        return "pending"
+    return "success" if states else "none"
+
+
+def fetch(repo, number, me):
+    state, merged, draft, sha = gh(f"repos/{repo}/pulls/{number}",
+                                   "[.state, .merged, .draft, .head.sha] | @tsv")[0].split("\t")
+    others = f'.[] | select(.user.login != "{me}")'
+    reviews = gh(f"repos/{repo}/pulls/{number}/reviews?per_page=100", f"{others} | .state")
+    comments = gh(f"repos/{repo}/issues/{number}/comments?per_page=100", f"{others} | .id")
+    return {
+        "state": "merged" if merged == "true" else state,
+        "draft": draft == "true",
+        "sha": sha,
+        "ci": ci_result(repo, sha),
+        "reviews": len(reviews),
+        "last_review": reviews[-1] if reviews else "",
+        "comments": len(comments),
+    }
+
+
+def changes(old, new):
+    out = []
+    if new["state"] != old["state"]:
+        out.append(new["state"] if new["state"] != "open" else "reopened")
+    if new["draft"] != old["draft"]:
+        out.append("back to draft" if new["draft"] else "marked ready")
+    if new["ci"] != old["ci"] and new["ci"] in ("failure", "success"):
+        out.append(f"CI {new['ci']}")
+    if new["reviews"] > old["reviews"]:
+        out.append(f"{new['reviews'] - old['reviews']} new review ({new['last_review']})")
+    if new["comments"] > old["comments"]:
+        out.append(f"{new['comments'] - old['comments']} new comment(s)")
+    return out
+
+
+def main():
+    try:
+        seen = json.load(open(STATE))
+    except (OSError, ValueError):
+        seen = {}
+    try:
+        me = gh("user", ".login")[0]
+    except (RuntimeError, IndexError, subprocess.SubprocessError) as e:
+        print(f"pr-shepherd: cannot reach GitHub: {e}")
+        return 1
+    entries = open_entries(ORG_FILES)
+    # A merged PR cannot change state again; skip it until its entry closes.
+    todo = [(s, r, n) for s, r, n in entries
+            if seen.get(f"{r}#{n}", {}).get("state") != "merged"]
+
+    def attempt(entry):
+        try:
+            return entry, fetch(entry[1], entry[2], me)
+        except (RuntimeError, IndexError, ValueError, subprocess.SubprocessError) as e:
+            return entry, e
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(attempt, todo))
+    n_changed = n_errors = 0
+    for (slug, repo, number), new in results:
+        key = f"{repo}#{number}"
+        if isinstance(new, Exception):
+            print(f"error {slug} ({key}): {new}")
+            n_errors += 1
+            continue
+        old = seen.get(key)
+        if old is not None:
+            found = changes(old, new)
+            if found:
+                print(f"would run /resume-entry {slug}: {', '.join(found)}")
+                n_changed += 1
+        seen[key] = new
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(seen, f, indent=1, sort_keys=True)
+    os.replace(tmp, STATE)
+    print(f"pr-shepherd: {len(todo)} PRs checked ({len(entries) - len(todo)} merged skipped), "
+          f"{n_changed} changed, {n_errors} errors")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
