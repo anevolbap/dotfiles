@@ -265,6 +265,8 @@ def test_act_review_starts_a_run_in_the_worktree(env):
     prompt = args[-1]
     assert "1 new review (CHANGES_REQUESTED)" in prompt
     assert f"{env.home}/.claude/commands/resume-entry.md" in prompt
+    assert "commit locally but do not push" in prompt
+    assert "one commit per review point" in prompt
     assert would_run(env.run()) == [] and len(env.calls()) == 1
 
 

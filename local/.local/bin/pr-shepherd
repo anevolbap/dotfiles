@@ -90,7 +90,7 @@ Trigger: {trigger} on {repo}#{number}.
 
 Follow {config}/commands/resume-entry.md with the argument "{slug}". You are in the worktree {worktree}.
 
-Do the routine steps on your own (listed in ~/.claude/oss-contributions.md). When the next step is a decision for Pablo (push back on a reviewer, an open question, a design choice, a PR title or body change, a prose reply, a new issue), do not wait: commit the local work, add `- [ ] decide: <question> (recommended: <option>)` to the entry's Pending, set the NEXT: line to that decision, and stop. If a command is refused, do not try another way: record it as a decision and stop.
+Do the routine steps on your own (listed in ~/.claude/oss-contributions.md). When the next step is a decision for Pablo (push back on a reviewer, an open question, a design choice, a PR title or body change, a prose reply, a new issue), do not wait: commit the local work, add `- [ ] decide: <question> (recommended: <option>)` to the entry's Pending, set the NEXT: line to that decision, and stop. While any decision for this PR is open, commit locally but do not push: the push, the replies and the review re-request go out together after Pablo decides. Make one commit per review point. If a command is refused, do not try another way: record it as a decision and stop.
 
 End with one line of at most 120 characters that says what you did."""
 
