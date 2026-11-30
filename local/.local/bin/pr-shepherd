@@ -1,28 +1,50 @@
 #!/usr/bin/env python3
-"""pr-shepherd: notice when a tracked PR changes and name the entry to resume.
+"""pr-shepherd: notice when a tracked PR changes and resume its entry.
+
+    pr-shepherd                 poll every tracked PR (the timer runs this)
+    pr-shepherd --run-one SLUG  start one headless run for that entry now
 
 Reads open entries (TODO, ONGOING, PAUSED) that have a :SLUG: and a GitHub
 :PR: in projects.org and work.org. For each PR it fetches over the REST API:
 the state (open, merged, closed), draft, the CI result of the head commit, and
 the number of reviews and comments by people other than me. It compares them
-with the last run, kept in ~/.local/state/pr-shepherd/seen.json, and prints
-one line per PR that changed:
+with the last run, kept in ~/.local/state/pr-shepherd/seen.json.
+
+What counts as a change, by kind: state (merged, closed, reopened), ready
+(draft flipped), ci (turned failure or success), review, comment. CI going to
+pending is stored but not reported. Codecov checks are ignored, since they
+report failure before the run ends. The first time a PR is seen only records
+it. A PR that cannot be fetched is reported and keeps its last state. A PR
+already seen as merged is not fetched again. PRs are fetched in parallel.
+
+A change whose kind is listed in PR_SHEPHERD_ACT (comma-separated, for example
+"review,ci"; empty by default) starts a headless run, at most 3 per poll, one
+at a time. Any other change only prints
 
     would run /resume-entry <slug>: CI failure, 1 new review (CHANGES_REQUESTED)
 
-Dry run only: it never starts Claude and never writes the org files.
+A run:
+- works in the worktree that has the entry's :BRANCH: checked out, found in
+  the clones under WT_GC_GLOBS (the wt-gc setting);
+- is skipped when Emacs has unsaved changes in the entry's org file, or when
+  another run holds the slug's lock;
+- uses ~/.claude-work for work.org entries and ~/.claude for the rest;
+- runs `claude -p --permission-mode dontAsk` with a tool allowlist, a $5
+  budget and a 45-minute timeout. The PreToolUse hooks still apply, and in
+  dontAsk mode a hook that would ask refuses instead, so claude-publish-guard
+  decides what may be pushed or posted. Decisions go into the entry as
+  `- [ ] decide:` lines with the NEXT: line pointing at them;
+- ends with a desktop notification. The session keeps the slug as its name.
+A run that is skipped or fails does not update seen.json, so the next poll
+tries again.
 
-What counts as a change: merged, closed, reopened, draft flipped, CI turned
-failure or success, new reviews, new comments. CI going to pending is stored
-but not reported. Codecov checks are ignored, since they report failure
-before the run ends. The first time a PR is seen only records it. A PR that
-cannot be fetched is reported and keeps its last state. A PR already seen as
-merged is not fetched again. PRs are fetched in parallel.
-
-PR_SHEPHERD_ORG_FILES (colon-separated) and PR_SHEPHERD_STATE override the
-inputs (tests). Output goes to the journal: journalctl --user -u pr-shepherd
+PR_SHEPHERD_ORG_FILES (colon-separated), PR_SHEPHERD_STATE and
+PR_SHEPHERD_CLAUDE override the inputs (tests). Output goes to the journal:
+journalctl --user -u pr-shepherd
 """
 
+import fcntl
+import glob
 import json
 import os
 import re
@@ -36,14 +58,43 @@ ORG_FILES = os.environ.get(
     f"{HOME}/Documents/org/projects.org:{HOME}/Documents/work/org/work.org",
 ).split(":")
 STATE = os.environ.get("PR_SHEPHERD_STATE", f"{HOME}/.local/state/pr-shepherd/seen.json")
+LOCKS = os.path.join(os.path.dirname(STATE), "locks")
+CLAUDE = os.environ.get("PR_SHEPHERD_CLAUDE", f"{HOME}/.local/bin/claude")
+ACT = {k for k in os.environ.get("PR_SHEPHERD_ACT", "").replace(" ", "").split(",") if k}
+GLOBS = os.environ.get("WT_GC_GLOBS", "").split()
+MAX_RUNS = 3
+BUDGET = "5"
+TIMEOUT = 45 * 60
 
 OPEN_RE = re.compile(r"^\*+ (TODO|ONGOING|PAUSED) ")
 PR_RE = re.compile(r"github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)")
 FAILED = {"failure", "timed_out", "cancelled", "action_required", "error"}
 
+ALLOWED = [
+    "Read", "Edit", "Write", "Grep", "Glob", "Skill", "Agent", "TodoWrite",
+    "Bash(git:*)", "Bash(gh:*)", "Bash(uv:*)", "Bash(rg:*)", "Bash(ls:*)", "Bash(cat:*)",
+    "Bash(head:*)", "Bash(tail:*)", "Bash(sed -n:*)", "Bash(awk:*)", "Bash(date:*)",
+    "Bash(diff:*)", "Bash(cp:*)", "Bash(mkdir:*)", "Bash(jq:*)", "Bash(wc:*)",
+]
+DENIED = [
+    "Bash(git push --force:*)", "Bash(git push -f:*)", "Bash(git push --force-with-lease:*)",
+    "Bash(git reset --hard:*)", "Bash(git branch -D:*)", "Bash(git worktree remove:*)",
+    "Bash(gh pr merge:*)", "Bash(gh pr close:*)", "Bash(gh issue create:*)",
+]
+
+PROMPT = """You run unattended, started by pr-shepherd. Nobody can answer a question or approve a prompt, and a command that needs approval is refused.
+
+Trigger: {trigger} on {repo}#{number}.
+
+Follow {config}/commands/resume-entry.md with the argument "{slug}". You are in the worktree {worktree}.
+
+Do the routine steps on your own (listed in ~/.claude/oss-contributions.md). When the next step is a decision for Pablo (push back on a reviewer, an open question, a design choice, a PR title or body change, a prose reply, a new issue), do not wait: commit the local work, add `- [ ] decide: <question> (recommended: <option>)` to the entry's Pending, set the NEXT: line to that decision, and stop. If a command is refused, do not try another way: record it as a decision and stop.
+
+End with one line of at most 120 characters that says what you did."""
+
 
 def open_entries(paths):
-    """(slug, repo, number) for open entries with a :SLUG: and a GitHub :PR:."""
+    """Open entries with a :SLUG: and a GitHub :PR:, as dicts."""
     found = []
     for path in paths:
         try:
@@ -55,10 +106,12 @@ def open_entries(paths):
             if re.match(r"^\*+ ", line):
                 m = PR_RE.search(props.get("PR", ""))
                 if is_open and props.get("SLUG") and m:
-                    found.append((props["SLUG"], m.group(1), m.group(2)))
+                    found.append({"slug": props["SLUG"], "repo": m.group(1),
+                                  "number": m.group(2), "branch": props.get("BRANCH", ""),
+                                  "org": path})
                 props, is_open = {}, bool(OPEN_RE.match(line))
                 continue
-            m = re.match(r"^\s*:(SLUG|PR):\s*(\S+)", line)
+            m = re.match(r"^\s*:(SLUG|PR|BRANCH):\s*(\S+)", line)
             if m and m.group(1) not in props:
                 props[m.group(1)] = m.group(2)
     return found
@@ -108,21 +161,113 @@ def fetch(repo, number, me):
 
 
 def changes(old, new):
+    """(kind, text) pairs."""
     out = []
     if new["state"] != old["state"]:
-        out.append(new["state"] if new["state"] != "open" else "reopened")
+        out.append(("state", new["state"] if new["state"] != "open" else "reopened"))
     if new["draft"] != old["draft"]:
-        out.append("back to draft" if new["draft"] else "marked ready")
+        out.append(("ready", "back to draft" if new["draft"] else "marked ready"))
     if new["ci"] != old["ci"] and new["ci"] in ("failure", "success"):
-        out.append(f"CI {new['ci']}")
+        out.append(("ci", f"CI {new['ci']}"))
     if new["reviews"] > old["reviews"]:
-        out.append(f"{new['reviews'] - old['reviews']} new review ({new['last_review']})")
+        out.append(("review", f"{new['reviews'] - old['reviews']} new review ({new['last_review']})"))
     if new["comments"] > old["comments"]:
-        out.append(f"{new['comments'] - old['comments']} new comment(s)")
+        out.append(("comment", f"{new['comments'] - old['comments']} new comment(s)"))
     return out
 
 
-def main():
+def find_worktree(branch):
+    """Path of the worktree that has `branch` checked out, under GLOBS."""
+    for pattern in GLOBS:
+        for repo in sorted(glob.glob(pattern)):
+            r = subprocess.run(["git", "-C", repo, "worktree", "list", "--porcelain"],
+                               capture_output=True, text=True)
+            path = None
+            for line in r.stdout.split("\n"):
+                if line.startswith("worktree "):
+                    path = line[len("worktree "):]
+                elif line == f"branch refs/heads/{branch}":
+                    return path
+    return None
+
+
+def org_unsaved(path):
+    """True when the Emacs daemon has unsaved changes in `path`."""
+    expr = (f'(let ((b (find-buffer-visiting "{path}"))) '
+            "(if (and b (buffer-modified-p b)) \"yes\" \"no\"))")
+    try:
+        r = subprocess.run(["emacsclient", "-e", expr], capture_output=True, text=True,
+                           timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0 and r.stdout.strip() == '"yes"'
+
+
+def notify(title, body):
+    try:
+        subprocess.run(["notify-send", title, body], timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def run_entry(entry, trigger):
+    """Start one headless run for the entry. Returns (ok, message)."""
+    slug = entry["slug"]
+    if not entry["branch"]:
+        return False, "no :BRANCH: in the entry"
+    worktree = find_worktree(entry["branch"])
+    if not worktree:
+        return False, f"no worktree has {entry['branch']} checked out"
+    if org_unsaved(entry["org"]):
+        return False, f"unsaved changes in {os.path.basename(entry['org'])}, save it"
+    os.makedirs(LOCKS, exist_ok=True)
+    with open(os.path.join(LOCKS, f"{slug}.lock"), "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False, "another run holds the lock"
+        config = f"{HOME}/.claude-work" if entry["org"].endswith("work.org") else f"{HOME}/.claude"
+        prompt = PROMPT.format(trigger=trigger, repo=entry["repo"], number=entry["number"],
+                               config=config, slug=slug, worktree=worktree)
+        dirs = sorted({os.path.dirname(p) for p in ORG_FILES} | {config})
+        cmd = [CLAUDE, "-p", "--name", slug, "--permission-mode", "dontAsk",
+               "--max-budget-usd", BUDGET, "--output-format", "json",
+               "--add-dir", *dirs, "--allowedTools", *ALLOWED,
+               "--disallowedTools", *DENIED, "--", prompt]
+        try:
+            r = subprocess.run(cmd, cwd=worktree, env=dict(os.environ, CLAUDE_CONFIG_DIR=config),
+                               capture_output=True, text=True, timeout=TIMEOUT)
+        except subprocess.TimeoutExpired:
+            notify(f"pr-shepherd: {slug}", "run timed out")
+            return False, "timed out after 45 minutes"
+    try:
+        out = json.loads(r.stdout)
+    except ValueError:
+        out = {}
+    lines = (out.get("result") or "").strip().splitlines()
+    summary = lines[-1] if lines else (r.stderr.strip().splitlines() or ["no output"])[-1]
+    ok = r.returncode == 0 and not out.get("is_error")
+    notify(f"pr-shepherd: {slug}", summary if ok else f"run failed: {summary}")
+    cost = out.get("total_cost_usd")
+    return ok, summary + (f" (${cost:.2f})" if isinstance(cost, (int, float)) else "")
+
+
+def run_one(slug):
+    match = [e for e in open_entries(ORG_FILES) if e["slug"] == slug]
+    if not match:
+        print(f"pr-shepherd: no open entry with :SLUG: {slug} and a :PR:")
+        return 1
+    ok, msg = run_entry(match[0], "manual run")
+    print(f"{'ran' if ok else 'run failed'} {slug}: {msg}")
+    return 0 if ok else 1
+
+
+def main(argv):
+    if argv[:1] == ["--run-one"] and len(argv) == 2:
+        return run_one(argv[1])
+    if argv:
+        print(__doc__.split("\n\n")[1])
+        return 2
     try:
         seen = json.load(open(STATE))
     except (OSError, ValueError):
@@ -134,30 +279,37 @@ def main():
         return 1
     entries = open_entries(ORG_FILES)
     # A merged PR cannot change state again; skip it until its entry closes.
-    todo = [(s, r, n) for s, r, n in entries
-            if seen.get(f"{r}#{n}", {}).get("state") != "merged"]
+    todo = [e for e in entries
+            if seen.get(f"{e['repo']}#{e['number']}", {}).get("state") != "merged"]
 
     def attempt(entry):
         try:
-            return entry, fetch(entry[1], entry[2], me)
+            return entry, fetch(entry["repo"], entry["number"], me)
         except (RuntimeError, IndexError, ValueError, subprocess.SubprocessError) as e:
             return entry, e
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(attempt, todo))
-    n_changed = n_errors = 0
-    for (slug, repo, number), new in results:
-        key = f"{repo}#{number}"
+    n_changed = n_errors = n_runs = 0
+    for entry, new in results:
+        slug, key = entry["slug"], f"{entry['repo']}#{entry['number']}"
         if isinstance(new, Exception):
             print(f"error {slug} ({key}): {new}")
             n_errors += 1
             continue
         old = seen.get(key)
-        if old is not None:
-            found = changes(old, new)
-            if found:
-                print(f"would run /resume-entry {slug}: {', '.join(found)}")
-                n_changed += 1
+        found = changes(old, new) if old is not None else []
+        if found:
+            n_changed += 1
+            trigger = ", ".join(text for _, text in found)
+            if ACT & {kind for kind, _ in found} and n_runs < MAX_RUNS:
+                n_runs += 1
+                ok, msg = run_entry(entry, trigger)
+                print(f"{'ran' if ok else 'run failed'} {slug} ({trigger}): {msg}")
+                if not ok:
+                    continue  # keep the old state so the next poll tries again
+            else:
+                print(f"would run /resume-entry {slug}: {trigger}")
         seen[key] = new
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
     tmp = STATE + ".tmp"
@@ -165,9 +317,9 @@ def main():
         json.dump(seen, f, indent=1, sort_keys=True)
     os.replace(tmp, STATE)
     print(f"pr-shepherd: {len(todo)} PRs checked ({len(entries) - len(todo)} merged skipped), "
-          f"{n_changed} changed, {n_errors} errors")
+          f"{n_changed} changed, {n_runs} runs, {n_errors} errors")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

@@ -1,8 +1,11 @@
-"""Tests for local/.local/bin/pr-shepherd, the dry-run PR event poller.
+"""Tests for local/.local/bin/pr-shepherd, the PR event poller.
 
 A fake `gh` first on PATH serves `gh api <path>` from api.json (keyed by the
 path) and applies the script's real --jq filter with jq. Each test edits
 api.json between runs, the way GitHub would change between two timer runs.
+Runs use a fake `claude` that records its arguments, working directory and
+config dir, a fake `emacsclient` and a no-op `notify-send`. The worktree is a
+real git worktree in a throwaway clone found through WT_GC_GLOBS.
 """
 
 import json
@@ -34,6 +37,7 @@ ORG = """#+TODO: TODO ONGOING PAUSED | DONE MERGED CANCELLED
 :PROPERTIES:
 :SLUG: reject-duplicate-dates
 :PR: https://github.com/{repo}/pull/7
+:BRANCH: feat/dup-dates
 :END:
 NEXT: wait for review.
 *** Context
@@ -52,21 +56,60 @@ NEXT: x
 """
 
 
+FAKE_CLAUDE = r"""#!/usr/bin/env python3
+import json, os, sys
+d = os.environ["FAKE_GH_DIR"]
+with open(os.path.join(d, "claude-calls.jsonl"), "a") as f:
+    f.write(json.dumps({"args": sys.argv[1:], "cwd": os.getcwd(),
+                        "config": os.environ.get("CLAUDE_CONFIG_DIR")}) + "\n")
+if os.environ.get("FAKE_CLAUDE_FAIL"):
+    print(json.dumps({"result": "budget exceeded", "is_error": True}))
+    sys.exit(1)
+print(json.dumps({"result": "working\nfixed 2 points, 1 decision recorded",
+                  "total_cost_usd": 0.42, "is_error": False}))
+"""
+
+FAKE_EMACSCLIENT = """#!/bin/sh
+if [ -n "$FAKE_UNSAVED" ]; then echo '"yes"'; else echo '"no"'; fi
+"""
+
+
+def git(*args):
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True,
+                   capture_output=True)
+
+
 class Env:
-    def __init__(self, tmp_path):
+    def __init__(self, tmp_path, org_name="projects.org"):
         self.dir = tmp_path
         self.api = {}
-        self.org = tmp_path / "projects.org"
+        self.org = tmp_path / org_name
         self.org.write_text(ORG.format(repo=REPO))
         self.state = tmp_path / "state" / "seen.json"
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
-        (bin_dir / "gh").write_text(FAKE_GH)
-        (bin_dir / "gh").chmod(0o755)
-        self.env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}",
+        for name, text in (("gh", FAKE_GH), ("claude", FAKE_CLAUDE),
+                           ("emacsclient", FAKE_EMACSCLIENT), ("notify-send", "#!/bin/sh\n")):
+            (bin_dir / name).write_text(text)
+            (bin_dir / name).chmod(0o755)
+        clone = tmp_path / "clones" / "widget-kit"
+        git("init", "-q", "-b", "main", str(clone))
+        git("-C", str(clone), "commit", "-q", "--allow-empty", "-m", "init")
+        self.worktree = tmp_path / "clones" / "widget-kit" / ".claude" / "worktrees" / "dup"
+        git("-C", str(clone), "worktree", "add", "-q", "-b", "feat/dup-dates", str(self.worktree))
+        self.home = tmp_path / "home"
+        self.env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", HOME=str(self.home),
                         FAKE_GH_DIR=str(tmp_path), PR_SHEPHERD_ORG_FILES=str(self.org),
-                        PR_SHEPHERD_STATE=str(self.state))
+                        PR_SHEPHERD_STATE=str(self.state),
+                        PR_SHEPHERD_CLAUDE=str(bin_dir / "claude"),
+                        WT_GC_GLOBS=f"{tmp_path}/clones/*/")
         self.set_pr()
+
+    def calls(self):
+        path = self.dir / "claude-calls.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines()]
 
     def set_pr(self, state="open", merged=False, draft=True, sha="abc", checks=(),
                statuses=(), reviews=(), comments=()):
@@ -85,11 +128,11 @@ class Env:
                 {"user": {"login": u}, "id": i} for i, u in enumerate(comments)],
         })
 
-    def run(self):
+    def run(self, *args, expect=0):
         (self.dir / "api.json").write_text(json.dumps(self.api))
-        r = subprocess.run(["python3", str(SCRIPT)], env=self.env, capture_output=True,
+        r = subprocess.run(["python3", str(SCRIPT), *args], env=self.env, capture_output=True,
                            text=True)
-        assert r.returncode == 0, r.stdout + r.stderr
+        assert r.returncode == expect, r.stdout + r.stderr
         return r.stdout
 
 
@@ -193,3 +236,93 @@ def test_org_files_are_never_written(env):
     env.set_pr(reviews=[("maintainer", "APPROVED")])
     env.run()
     assert env.org.read_text() == before
+
+
+# Headless runs
+
+
+def test_timer_stays_dry_without_act(env):
+    env.run()
+    env.set_pr(reviews=[("maintainer", "CHANGES_REQUESTED")])
+    assert would_run(env.run())
+    assert env.calls() == []
+
+
+def test_act_review_starts_a_run_in_the_worktree(env):
+    env.env["PR_SHEPHERD_ACT"] = "review,ci"
+    env.run()
+    env.set_pr(reviews=[("maintainer", "CHANGES_REQUESTED")])
+    out = env.run()
+    assert ("ran reject-duplicate-dates (1 new review (CHANGES_REQUESTED)): "
+            "fixed 2 points, 1 decision recorded ($0.42)") in out
+    [call] = env.calls()
+    assert call["cwd"] == str(env.worktree)
+    assert call["config"] == str(env.home / ".claude")
+    args = call["args"]
+    assert args[args.index("--permission-mode") + 1] == "dontAsk"
+    assert args[args.index("--name") + 1] == "reject-duplicate-dates"
+    assert "Bash(git push --force:*)" in args
+    prompt = args[-1]
+    assert "1 new review (CHANGES_REQUESTED)" in prompt
+    assert f"{env.home}/.claude/commands/resume-entry.md" in prompt
+    assert would_run(env.run()) == [] and len(env.calls()) == 1
+
+
+def test_act_ignores_kinds_not_listed(env):
+    env.env["PR_SHEPHERD_ACT"] = "ci"
+    env.run()
+    env.set_pr(reviews=[("maintainer", "COMMENTED")])
+    assert would_run(env.run())
+    assert env.calls() == []
+
+
+def test_failed_run_keeps_the_old_state(env):
+    env.env.update(PR_SHEPHERD_ACT="review", FAKE_CLAUDE_FAIL="1")
+    env.run()
+    env.set_pr(reviews=[("maintainer", "CHANGES_REQUESTED")])
+    assert "run failed reject-duplicate-dates" in env.run()
+    del env.env["FAKE_CLAUDE_FAIL"]
+    assert "ran reject-duplicate-dates" in env.run()
+    assert len(env.calls()) == 2
+
+
+def test_unsaved_org_buffer_skips_the_run(env):
+    env.env.update(PR_SHEPHERD_ACT="review", FAKE_UNSAVED="1")
+    env.run()
+    env.set_pr(reviews=[("maintainer", "CHANGES_REQUESTED")])
+    assert "unsaved changes in projects.org" in env.run()
+    assert env.calls() == []
+
+
+def test_held_lock_skips_the_run(env):
+    import fcntl
+    locks = env.state.parent / "locks"
+    locks.mkdir(parents=True)
+    with open(locks / "reject-duplicate-dates.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        out = env.run("--run-one", "reject-duplicate-dates", expect=1)
+    assert "another run holds the lock" in out
+    assert env.calls() == []
+
+
+def test_run_one(env):
+    out = env.run("--run-one", "reject-duplicate-dates")
+    assert "ran reject-duplicate-dates: fixed 2 points" in out
+    assert "manual run" in env.calls()[0]["args"][-1]
+    assert not env.state.exists()
+
+
+def test_run_one_unknown_slug(env):
+    assert "no open entry" in env.run("--run-one", "nope", expect=1)
+
+
+def test_run_one_without_worktree(env):
+    env.env["WT_GC_GLOBS"] = str(env.dir / "nowhere")
+    assert "no worktree has feat/dup-dates" in env.run("--run-one", "reject-duplicate-dates",
+                                                        expect=1)
+
+
+def test_work_org_entries_use_the_work_config(tmp_path):
+    env = Env(tmp_path, org_name="work.org")
+    env.run("--run-one", "reject-duplicate-dates")
+    assert env.calls()[0]["config"] == str(env.home / ".claude-work")
