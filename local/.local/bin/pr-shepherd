@@ -26,6 +26,8 @@ at a time. Any other change only prints
 A run:
 - works in the worktree that has the entry's :BRANCH: checked out, found in
   the clones under WT_GC_GLOBS (the wt-gc setting);
+- first fetches and fast-forwards that worktree when it is clean, and tells
+  the run when it could not;
 - is skipped when Emacs has unsaved changes in the entry's org file, or when
   another run holds the slug's lock;
 - uses ~/.claude-work for work.org entries and ~/.claude for the rest;
@@ -203,6 +205,21 @@ def org_unsaved(path):
     return r.returncode == 0 and r.stdout.strip() == '"yes"'
 
 
+def sync_worktree(path):
+    """Fetch and fast-forward a clean worktree to its upstream; '' or a note."""
+    def git(*args):
+        return subprocess.run(["git", "-C", path, *args], capture_output=True, text=True)
+    if git("rev-parse", "--abbrev-ref", "@{u}").returncode != 0:
+        return ""
+    if git("status", "--porcelain").stdout.strip():
+        return "The worktree has uncommitted changes and was not synced with its upstream."
+    if git("fetch", "-q").returncode != 0:
+        return "git fetch failed; the branch may be behind its upstream."
+    if git("merge", "--ff-only", "-q", "@{u}").returncode != 0:
+        return "The branch has diverged from its upstream and was not synced."
+    return ""
+
+
 def notify(title, body):
     try:
         subprocess.run(["notify-send", title, body], timeout=10)
@@ -227,6 +244,9 @@ def run_entry(entry, trigger):
         except BlockingIOError:
             return False, "another run holds the lock"
         config = f"{HOME}/.claude-work" if entry["org"].endswith("work.org") else f"{HOME}/.claude"
+        note = sync_worktree(worktree)
+        if note:
+            trigger = f"{trigger}. {note}"
         prompt = PROMPT.format(trigger=trigger, repo=entry["repo"], number=entry["number"],
                                config=config, slug=slug, worktree=worktree)
         dirs = sorted({os.path.dirname(p) for p in ORG_FILES} | {config})

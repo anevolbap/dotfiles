@@ -326,3 +326,22 @@ def test_work_org_entries_use_the_work_config(tmp_path):
     env = Env(tmp_path, org_name="work.org")
     env.run("--run-one", "reject-duplicate-dates")
     assert env.calls()[0]["config"] == str(env.home / ".claude-work")
+
+
+def test_run_fast_forwards_a_clean_worktree(env):
+    bare = env.dir / "remote.git"
+    git("init", "-q", "--bare", str(bare))
+    git("-C", str(env.worktree), "remote", "add", "origin", str(bare))
+    git("-C", str(env.worktree), "push", "-q", "-u", "origin", "feat/dup-dates")
+    other = env.dir / "other"
+    git("clone", "-q", "-b", "feat/dup-dates", str(bare), str(other))
+    git("-C", str(other), "commit", "-q", "--allow-empty", "-m", "merge main")
+    git("-C", str(other), "push", "-q")
+    env.run("--run-one", "reject-duplicate-dates")
+    head = subprocess.run(["git", "-C", str(env.worktree), "log", "-1", "--format=%s"],
+                          capture_output=True, text=True).stdout.strip()
+    assert head == "merge main"
+    assert "not synced" not in env.calls()[0]["args"][-1]
+    (env.worktree / "wip.txt").write_text("x")
+    env.run("--run-one", "reject-duplicate-dates")
+    assert "uncommitted changes and was not synced" in env.calls()[1]["args"][-1]
