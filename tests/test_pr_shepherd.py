@@ -269,6 +269,7 @@ def test_act_review_starts_a_run_in_the_worktree(env):
     assert "do not push or post anything for this PR until it is decided" in prompt
     assert "one per review point or decision" in prompt
     assert "one simple command per Bash call" in prompt
+    assert "never in the repository" in prompt
     assert "check every factual claim with a command" in prompt
     assert str(env.state.parent / "drafts") in prompt
     assert would_run(env.run()) == [] and len(env.calls()) == 1

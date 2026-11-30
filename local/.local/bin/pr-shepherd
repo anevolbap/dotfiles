@@ -107,6 +107,7 @@ DENIED = [
 RULES = """How to work:
 - Nobody can answer a question or approve a prompt, and a command that needs approval is refused. If a command is refused, do not try another way: record it as a decision and stop.
 - Run one simple command per Bash call: no pipes, `;`, `&&` or `cd`. Read files with the Read and Grep tools. `git`, `gh`, `uv run` and `rg` work.
+- Put scratch files (repro scripts, notes) under {drafts}/scratch/, never in the repository: you cannot delete files there.
 
 What you do on your own on this PR, which Pablo authored: commits (one per review point or decision), the push to its branch, replies on review threads, comments in the PR conversation, edits of the PR title or body, re-requesting review from past reviewers, and `gh pr ready`. Before you post any text, follow ~/.claude/oss-contributions.md: (1) check every factual claim with a command, and cut or rewrite any claim you cannot prove; (2) review the text against its style rules; (3) check the PR timeline so nothing is posted twice. Write the text to {drafts}/{slug}-<short-name>.md first and post it with `-F body=@<file>`.
 
