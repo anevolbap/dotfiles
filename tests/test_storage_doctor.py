@@ -42,6 +42,7 @@ HEALTHY = {
     "kernels": "ii  linux-image-6.12.115+deb13.1-amd64 6.12.115-2\n"
                "ii  linux-image-6.12.118+deb13-amd64 6.12.118-1\n",
     "uname": "6.12.115+deb13.1-amd64\n",
+    "apt-get-s": "0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n",
     "journalctl": "Archived and active journals take up 42.6M in the file system.\n",
     "du-apt": "1000\t/var/cache/apt/archives\n",
     "du-tmp": "5000\t/tmp/a\n9000\t/tmp\n",
@@ -117,6 +118,12 @@ def test_cached_upgrade_with_room_is_ok(machine):
                       "apt-cache": "Installed-Size: 480000\n"})
     assert p.returncode == 0, p.stdout
     assert "ok    upgrade   1 pending" in p.stdout
+
+
+def test_broken_apt_is_not_reported_as_nothing_to_upgrade(machine):
+    p, calls = machine(**{"apt-get-s": "E: Unmet dependencies. Try 'apt --fix-broken install'\n"})
+    assert "warn  upgrade   apt cannot simulate the upgrade" in p.stdout
+    assert "apt-get -s --with-new-pkgs upgrade" in calls
 
 
 def test_unconfigured_packages_are_critical(machine):

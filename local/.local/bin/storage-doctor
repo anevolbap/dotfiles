@@ -86,11 +86,15 @@ def root_free():
 
 
 def check_upgrade():
-    sim = run(["apt-get", "-s", "upgrade"])
+    # --with-new-pkgs matches "apt upgrade", which also installs new kernels.
+    sim = run(["apt-get", "-s", "--with-new-pkgs", "upgrade"])
     pkgs = re.findall(r"^Inst (\S+)", sim, re.M)
+    if not pkgs and not re.search(r"\d+ upgraded, \d+ newly installed", sim):
+        return [(WARN, "upgrade", "apt cannot simulate the upgrade (broken dependencies?)",
+                 "sudo apt-get -f install")]
     if not pkgs:
         return [(OK, "upgrade", "nothing to upgrade", None)]
-    summary = run(["apt-get", "--print-uris", "upgrade"])
+    summary = run(["apt-get", "--print-uris", "--with-new-pkgs", "upgrade"])
     get = re.search(r"Need to get ([\d.,]+ k?[MG]?B)(?:/[\d.,]+ k?[MG]?B)? of archives", summary)
     after = re.search(r"After this operation, ([\d.,]+ k?[MG]?B) (?:of additional )?disk space "
                       r"will be (used|freed)", summary)
