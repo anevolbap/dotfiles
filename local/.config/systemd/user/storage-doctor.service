@@ -1,0 +1,10 @@
+[Unit]
+Description=Check disk space and apt state, notify when something needs attention
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/storage-doctor --notify
+# 1 means a warning and 2 a critical check. The notification reports those,
+# so they are not unit failures.
+SuccessExitStatus=1 2
+# Output goes to the journal: journalctl --user -u storage-doctor

@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""
+storage-doctor: check the disks before they fill up and break an upgrade.
+
+The root partition is small and holds /usr, /var, /boot and /tmp.  When it
+reaches 100%, apt stops halfway through an upgrade and leaves packages
+unpacked but not configured.  This script reads the state, changes nothing,
+and prints one line per check with the command that fixes it:
+
+    space      used space and inodes on / and /home
+    upgrade    free space on / against what the pending apt upgrade needs
+    dpkg       packages left unpacked or half configured
+    apt-cache  downloaded .deb files in /var/cache/apt/archives
+    journal    size of the systemd journal
+    kernels    kernels other than the running and the newest one
+    tmp        large entries in /tmp (on /, unlike ~/tmp)
+
+    storage-doctor              all checks
+    storage-doctor --packages   also list large packages not used since install
+    storage-doctor --notify     desktop notification when a check warns (for the timer)
+
+Exit status: 0 all ok, 1 a warning, 2 critical.  Needs no root.
+"""
+
+import argparse
+import os
+import re
+import subprocess
+import time
+
+OK, WARN, CRIT = 0, 1, 2
+LABEL = {OK: "ok", WARN: "warn", CRIT: "CRIT"}
+MB = 1024 ** 2
+
+
+def run(cmd):
+    """Return stdout, or an empty string if the command failed."""
+    env = dict(os.environ, LC_ALL="C")
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env)
+    except FileNotFoundError:
+        return ""
+    return p.stdout
+
+
+def human(n):
+    for unit in ("B", "K", "M", "G"):
+        if abs(n) < 1024:
+            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024
+    return f"{n:.1f}T"
+
+
+def apt_size(text):
+    """'5,608 kB' -> bytes.  apt uses SI units."""
+    num, unit = text.replace(",", "").split()
+    return float(num) * {"B": 1, "kB": 1e3, "MB": 1e6, "GB": 1e9}[unit]
+
+
+def check_space(paths, warn_pct, crit_pct):
+    out = run(["df", "-B1", "--output=target,size,avail,ipcent", *paths])
+    seen, res = set(), []
+    for line in out.splitlines()[1:]:
+        target, size, avail, ipct = line.split()
+        if target in seen:
+            continue
+        seen.add(target)
+        size, avail = int(size), int(avail)
+        pct = round(100 * (size - avail) / size) if size else 0
+        ipct = int(ipct.rstrip("%")) if ipct != "-" else 0
+        worst = max(pct, ipct)
+        level = CRIT if worst >= crit_pct else WARN if worst >= warn_pct else OK
+        fix = "storage-doctor --packages, then sudo apt-get --auto-remove purge <pkg>" \
+            if target == "/" else f"du -xh --max-depth=2 {target} | sort -h | tail"
+        res.append((level, "space", f"{target} {pct}% used, {human(avail)} free, inodes {ipct}%",
+                    fix if level else None))
+    return res
+
+
+def root_free():
+    for line in run(["df", "-B1", "--output=target,size,avail,ipcent", "/"]).splitlines()[1:]:
+        target, _, avail, _ = line.split()
+        if target == "/":
+            return int(avail)
+    return 0
+
+
+def check_upgrade():
+    sim = run(["apt-get", "-s", "upgrade"])
+    pkgs = re.findall(r"^Inst (\S+)", sim, re.M)
+    if not pkgs:
+        return [(OK, "upgrade", "nothing to upgrade", None)]
+    summary = run(["apt-get", "--print-uris", "upgrade"])
+    get = re.search(r"Need to get ([\d.,]+ k?[MG]?B)(?:/[\d.,]+ k?[MG]?B)? of archives", summary)
+    after = re.search(r"After this operation, ([\d.,]+ k?[MG]?B) (?:of additional )?disk space "
+                      r"will be (used|freed)", summary)
+    download = apt_size(get.group(1)) if get else 0
+    growth = apt_size(after.group(1)) if after and after.group(2) == "used" else 0
+    # dpkg unpacks each package next to the old files before it removes them,
+    # so the biggest package needs its full installed size free for a moment.
+    show = run(["apt-cache", "show", "--no-all-versions", *pkgs])
+    biggest = max((int(k) * 1024 for k in re.findall(r"^Installed-Size: (\d+)", show, re.M)),
+                  default=0)
+    need = download + growth + biggest
+    free = root_free()
+    msg = (f"{len(pkgs)} pending, needs about {human(need)} on / "
+           f"(download {human(download)}, growth {human(growth)}, unpack {human(biggest)}), "
+           f"{human(free)} free")
+    if need > free:
+        return [(CRIT, "upgrade", msg, "free space on / before you run apt upgrade")]
+    if need > free / 2:
+        return [(WARN, "upgrade", msg, "sudo apt-get clean, or free space before the upgrade")]
+    return [(OK, "upgrade", msg, None)]
+
+
+def check_dpkg():
+    out = run(["dpkg-query", "-W", "-f=${db:Status-Abbrev} ${Package}\n"])
+    bad = [l.split()[1] for l in out.splitlines()
+           if l.split() and not l.startswith(("ii", "rc"))]
+    if not bad:
+        return [(OK, "dpkg", "all packages configured", None)]
+    shown = " ".join(bad[:5]) + (" ..." if len(bad) > 5 else "")
+    return [(CRIT, "dpkg", f"{len(bad)} packages not configured: {shown}",
+             "sudo dpkg --configure -a && sudo apt-get -f install")]
+
+
+def du_bytes(path):
+    out = run(["du", "-sxb", path]).split()
+    return int(out[0]) if out else 0
+
+
+def check_apt_cache(limit):
+    n = du_bytes("/var/cache/apt/archives")
+    level = WARN if n > limit else OK
+    return [(level, "apt-cache", f"{human(n)} of downloaded packages",
+             "sudo apt-get clean" if level else None)]
+
+
+def check_journal(limit):
+    m = re.search(r"take up ([\d.]+)([BKMGT])", run(["journalctl", "--disk-usage"]))
+    if not m:
+        return [(OK, "journal", "size unknown (no read access)", None)]
+    n = float(m.group(1)) * 1024 ** "BKMGT".index(m.group(2))
+    level = WARN if n > limit else OK
+    return [(level, "journal", f"{human(n)}",
+             "sudo journalctl --vacuum-size=100M" if level else None)]
+
+
+def newer(a, b):
+    return subprocess.run(["dpkg", "--compare-versions", a, "gt", b]).returncode == 0
+
+
+def check_kernels():
+    out = run(["dpkg-query", "-W", "-f=${db:Status-Abbrev} ${Package} ${Version}\n",
+               "linux-image-[0-9]*"])
+    # Purged kernels stay in the dpkg database with no version: skip them.
+    rows = [l.split() for l in out.splitlines() if len(l.split()) == 3]
+    installed = [(p, v) for s, p, v in rows if s.startswith("ii")]
+    leftover = [p for s, p, v in rows if s.startswith("rc")]
+    if not installed:
+        return [(OK, "kernels", "none found", None)]
+    running = "linux-image-" + run(["uname", "-r"]).strip()
+    newest = installed[0]
+    for pv in installed[1:]:
+        if newer(pv[1], newest[1]):
+            newest = pv
+    extra = [p for p, v in installed if p not in (running, newest[0])]
+    res = [(WARN if extra else OK, "kernels",
+            f"{len(installed)} installed, running {running.removeprefix('linux-image-')}"
+            + (f", extra: {' '.join(extra)}" if extra else ""),
+            "sudo apt-get autoremove --purge (after a reboot into the newest)" if extra else None)]
+    if leftover:
+        res.append((WARN, "kernels", f"config left from {len(leftover)} removed kernels",
+                    "sudo apt-get purge " + " ".join(leftover)))
+    return res
+
+
+def check_tmp(limit):
+    out = run(["du", "-xb", "--max-depth=1", "/tmp"])
+    big = []
+    for line in out.splitlines():
+        n, path = line.split("\t", 1)
+        if path != "/tmp" and int(n) > limit:
+            big.append((int(n), path))
+    if not big:
+        return [(OK, "tmp", f"no entry in /tmp over {human(limit)}", None)]
+    big.sort(reverse=True)
+    shown = ", ".join(f"{p} {human(n)}" for n, p in big[:3])
+    return [(WARN, "tmp", f"{len(big)} large: {shown}",
+             "check the owner before you delete; some belong to running jobs")]
+
+
+def unused_packages(min_mb=40, grace_days=2, min_age_days=30):
+    """Large packages whose files were not read since install.
+
+    Uses atime (relatime updates it at most once a day).  Shared libraries
+    are skipped because ldconfig reads them on every upgrade, and anything
+    read within grace_days of the install is treated as the install itself
+    or a disk-wide scan right after it.  An upgrade resets the atimes, so
+    packages installed or upgraded in the last min_age_days are not judged.
+    """
+    manual = set(run(["apt-mark", "showmanual"]).split())
+    out = run(["dpkg-query", "-W", "-f=${Installed-Size}\t${Package}:${Architecture}\n"])
+    skip = re.compile(r"\.so(\.|$)|/share/doc/|/man/|\.pyc$")
+    rows, recent = [], 0
+    for line in out.splitlines():
+        size, pkg = line.split("\t")
+        size = int(size or 0) * 1024
+        if size < min_mb * MB:
+            continue
+        name = pkg.split(":")[0]
+        lst = next((f for f in (f"/var/lib/dpkg/info/{pkg}.list", f"/var/lib/dpkg/info/{name}.list")
+                    if os.path.exists(f)), None)
+        if not lst:
+            continue
+        installed = os.path.getmtime(lst)
+        if time.time() - installed < min_age_days * 86400:
+            recent += 1
+            continue
+        last = 0
+        for f in open(lst).read().split("\n"):
+            if not f or skip.search(f) or os.path.islink(f) or not os.path.isfile(f):
+                continue
+            try:
+                last = max(last, os.stat(f).st_atime)
+            except OSError:
+                pass
+        if last - installed < grace_days * 86400:
+            rows.append((size, name, name in manual, installed))
+    rows.sort(reverse=True)
+    print(f"\nLarge packages not used since install (M = installed by hand), "
+          f"{recent} skipped as installed or upgraded in the last {min_age_days} days")
+    for size, name, is_manual, installed in rows:
+        day = time.strftime("%F", time.localtime(installed))
+        print(f"  {human(size):>7} {'M' if is_manual else ' '} {name}  (installed {day})")
+    print("  Libraries are kept by the package that needs them:\n"
+          "  apt-cache rdepends --installed <lib>.  Simulate first: apt-get -s --auto-remove purge <pkg>")
+
+
+def notify(results):
+    bad = [r for r in results if r[0]]
+    if not bad:
+        return
+    worst = max(r[0] for r in bad)
+    body = "\n".join(f"{r[1]}: {r[2]}" for r in bad)
+    run(["notify-send", "-u", "critical" if worst == CRIT else "normal",
+         "-a", "storage-doctor", "Disk space", body])
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--packages", action="store_true",
+                    help="also list large packages not used since install (slower)")
+    ap.add_argument("--notify", action="store_true",
+                    help="send a desktop notification when a check warns")
+    ap.add_argument("--warn", type=int, default=85, help="warn at this %% used (default 85)")
+    ap.add_argument("--crit", type=int, default=95, help="critical at this %% used (default 95)")
+    args = ap.parse_args()
+
+    results = (check_space(["/", "/home"], args.warn, args.crit) + check_upgrade()
+               + check_dpkg() + check_apt_cache(500 * MB) + check_journal(500 * MB)
+               + check_kernels() + check_tmp(200 * MB))
+    for level, name, msg, fix in results:
+        print(f"{LABEL[level]:<4}  {name:<9} {msg}")
+        if fix:
+            print(f"{'':16}fix: {fix}")
+    if args.packages:
+        unused_packages()
+    if args.notify:
+        notify(results)
+    raise SystemExit(max(r[0] for r in results))
+
+
+if __name__ == "__main__":
+    main()

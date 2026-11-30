@@ -55,12 +55,14 @@ orderless, consult, embark, corfu, and cape. Python uses eglot with the
 - `claude-publish-guard`: Claude Code hook that lets agents push and post only to my own repositories; elsewhere it blocks or asks.
 - `claude-token-report`: shows where Claude Code tokens go, from the transcripts.
 - `corne-rgb-alert`: makes the Corne blink over Raw HID (see [docs/corne-rgb-alert.md](docs/corne-rgb-alert.md)).
+- `doctor`: one entry point for the `*-doctor` scripts: `doctor storage` runs `storage-doctor`, `doctor sleep` runs `sleep-doctor`.
 - `notify-when-done`: runs a command and sends a desktop notification when it ends.
 - `org-agent-apply`: applies the triage proposals ticked in `review-triage.org`.
 - `org-review-triage`: runs Claude headless to propose actions for the REVIEW entries in `tasks.org`.
 - `osd`: changes volume or brightness and shows the level in a dunst popup.
 - `roam-problem`: writes a problem and fix note into org-roam (`$ROAM_DIR`, default `~/org/roam-notes`).
 - `sleep-doctor`: finds out why a resume from suspend ended in a black screen.
+- `storage-doctor`: checks free space on `/` and `/home`, room for the pending apt upgrade, half-configured packages, apt cache, journal, old kernels and `/tmp`. `--packages` lists large packages not used since install. A daily user timer runs it with `--notify`.
 
 ### systemd user units
 
@@ -72,6 +74,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now browser-session-snapshot.timer  # every 15 min
 systemctl --user enable --now org-review-triage.timer         # daily at 02:00
 systemctl --user enable --now org-agent.path                  # when review-triage.org changes
+systemctl --user enable --now storage-doctor.timer            # daily at 11:00
 ```
 
 `emacs.service.d/restart.conf` is a drop-in for the Emacs daemon unit and

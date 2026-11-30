@@ -1,0 +1,21 @@
+#!/bin/bash
+# doctor: one entry point for the *-doctor scripts next to it.
+#   doctor storage --packages   runs storage-doctor --packages
+#   doctor sleep -n 20          runs sleep-doctor -n 20
+dir=$(dirname "$(readlink -f "$0")")
+if [[ -z $1 || $1 == -h || $1 == --help ]]; then
+    echo "usage: doctor <name> [args...]"
+    echo "doctors:"
+    for f in "$dir"/*-doctor; do
+        n=$(basename "$f" -doctor)
+        echo "  $n"
+    done
+    exit 0
+fi
+name=$1
+shift
+if [[ ! -x $dir/$name-doctor ]]; then
+    echo "doctor: no doctor named '$name' (try: doctor --help)" >&2
+    exit 64
+fi
+exec "$dir/$name-doctor" "$@"
