@@ -204,6 +204,8 @@ args = sys.argv[1:]
 if os.environ.get("FAKE_GH_FAIL") or args[:1] != ["api"]:
     sys.exit(1)
 path = args[1]
+if os.environ.get("FAKE_NOT_PR") and "/pulls/" in path:
+    sys.exit(1)
 if path.endswith("/reviews"):
     print(os.environ.get("FAKE_REVIEWERS", "").replace(",", "\\n"))
 else:
@@ -253,11 +255,47 @@ def test_done_reply_on_my_pr_passes(own, gh_env):
     assert verdict(run_hook(cmd, own, gh_env)) == "pass"
 
 
-def test_other_replies_ask(own, gh_env):
-    for body in ("-f body='Done in 1a2b3c4, and also renamed x.'",
-                 "-F body=@reply.md",
-                 "-f body='Done in 1a2b3c4.' -f extra=1"):
+def test_prose_reply_on_my_pr_passes(own, gh_env):
+    for body in ("-f body='Done in 1a2b3c4, and also renamed x.'", "-F body=@reply.md"):
+        assert verdict(run_hook(f"gh api {REPLIES} {body}", own, gh_env)) == "pass", body
+
+
+def test_reply_with_extra_fields_asks(own, gh_env):
+    for body in ("-f body='Done in 1a2b3c4.' -f extra=1", "--input reply.json",
+                 "-F commit_id=@sha.txt"):
         assert verdict(run_hook(f"gh api {REPLIES} {body}", own, gh_env)) == "ask", body
+
+
+CONVERSATION = "repos/example-org/GadgetPy/issues/7/comments"
+PR = "repos/example-org/GadgetPy/pulls/7"
+
+
+def test_conversation_comment_on_my_pr_passes(own, gh_env):
+    assert verdict(run_hook(f"gh api {CONVERSATION} -F body=@reply.md", own, gh_env)) == "pass"
+
+
+def test_comment_on_an_issue_asks(own, gh_env):
+    gh_env["FAKE_NOT_PR"] = "1"
+    assert verdict(run_hook(f"gh api {CONVERSATION} -F body=@reply.md", own, gh_env)) == "ask"
+
+
+def test_comment_on_someone_elses_pr_asks(own, gh_env):
+    gh_env["FAKE_AUTHOR"] = "someone"
+    assert verdict(run_hook(f"gh api {CONVERSATION} -F body=@reply.md", own, gh_env)) == "ask"
+
+
+def test_title_and_body_edit_on_my_pr_passes(own, gh_env):
+    cmd = f"gh api -X PATCH {PR} -f title='fix: x' -F body=@body.md"
+    assert verdict(run_hook(cmd, own, gh_env)) == "pass"
+
+
+def test_other_pr_edits_ask(own, gh_env):
+    for cmd in (f"gh api -X PATCH {PR} -f state=closed",
+                f"gh api -X PATCH {PR} -f base=other",
+                f"gh api {PR} -f title=x"):
+        assert verdict(run_hook(cmd, own, gh_env)) == "ask", cmd
+    gh_env["FAKE_AUTHOR"] = "someone"
+    assert verdict(run_hook(f"gh api -X PATCH {PR} -F body=@body.md", own, gh_env)) == "ask"
 
 
 def test_done_reply_on_someone_elses_pr_asks(own, gh_env):

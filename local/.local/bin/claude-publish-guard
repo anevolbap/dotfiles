@@ -11,10 +11,14 @@ not by what it is:
   gh api calls that write) to a repository not owned by OWNERS: ask me first.
 - anything it cannot parse that looks like a publish: ask me first.
 
-Routine steps on a PR I authored pass even in someone else's repository:
-`gh pr ready <N>`, a review-thread reply whose body is only "Done in <sha>.",
+Steps on a PR I authored pass even in someone else's repository:
+`gh pr ready <N>`, a review-thread reply, a comment in the PR conversation
+(`gh api repos/O/R/issues/<N>/comments` with only a body), an edit of the PR
+title or body (`gh api -X PATCH repos/O/R/pulls/<N>` with only title/body),
 and a re-request of review from someone who already reviewed the PR. The
-author and reviewers are looked up with `gh api`; if that fails, it asks.
+author and reviewers are looked up with `gh api`; if that fails, or <N> is an
+issue and not my PR, it asks. Whether the text is ready to post is decided
+before the command, by the rules in ~/.claude/oss-contributions.md.
 
 Without -R, gh picks its target from the clone, and in a fork clone
 `gh pr create` targets the parent. So a clone with any remote outside OWNERS
@@ -43,7 +47,9 @@ GH_WRITES = {
 
 GITHUB_RE = re.compile(r"github\.com[:/]+([^/\s]+)/([^/\s]+?)(?:\.git)?(?:/|$)")
 OPERATORS = {"&&", "||", ";", "|", "&", "\n"}
-DONE_REPLY_RE = re.compile(r"(?:Done|Fixed) in [0-9a-f]{7,40}\.?")
+PR_WRITE_RE = re.compile(
+    r"/?repos/([^/]+/[^/]+)/(?:pulls/(\d+)/(comments/\d+/replies|requested_reviewers)"
+    r"|issues/(\d+)/(comments)|pulls/(\d+)())")
 
 
 def owner_of(url):
@@ -189,7 +195,7 @@ def check_gh_api(cwd, args):
     m = re.match(r"^/?repos/([^/]+)/", path or "")
     if m and m.group(1) in OWNERS:
         return None
-    if (method or "POST") == "POST" and routine_api(cwd, path or "", fields):
+    if routine_api(cwd, method or "POST", path or "", fields):
         return None
     return f"gh api {method or 'POST'} {path} writes outside my repositories. Approve?"
 
@@ -225,22 +231,30 @@ def routine_ready(cwd, args):
     return number is not None and my_pr(cwd, repo, number)
 
 
-def routine_api(cwd, path, fields):
-    """A templated thread reply or a review re-request, on a PR I authored."""
-    m = re.fullmatch(r"/?repos/([^/]+/[^/]+)/pulls/(\d+)/(comments/\d+/replies|requested_reviewers)",
-                     path)
+def routine_api(cwd, method, path, fields):
+    """A write on a PR I authored: thread reply, conversation comment, title or
+    body edit, or a review re-request."""
+    m = PR_WRITE_RE.fullmatch(path)
     if not m or not fields:
         return False
-    repo, number, kind = m.groups()
+    repo = m.group(1)
+    number = m.group(2) or m.group(4) or m.group(6)
+    kind = m.group(3) or m.group(5) or "pr"
     pairs = []
     for flag, value in fields:
         if flag == "--input" or "=" not in value:
             return False
         key, val = value.split("=", 1)
-        if flag in ("-F", "--field") and val.startswith("@"):
+        if flag in ("-F", "--field") and val.startswith("@") and key != "body":
             return False
         pairs.append((key, val))
-    if kind == "requested_reviewers":
+    keys = [k for k, _ in pairs]
+    if kind == "pr":
+        if method != "PATCH" or not set(keys) <= {"title", "body"} or len(keys) != len(set(keys)):
+            return False
+    elif method != "POST":
+        return False
+    elif kind == "requested_reviewers":
         logins = {v for k, v in pairs if k == "reviewers[]"}
         if not logins or len(logins) != len(pairs):
             return False
@@ -248,9 +262,10 @@ def routine_api(cwd, path, fields):
             return False
         reviewed = gh_api_lines(cwd, f"repos/{repo}/pulls/{number}/reviews", ".[].user.login")
         return reviewed is not None and logins <= set(reviewed)
-    if len(pairs) != 1 or pairs[0][0] != "body" or not DONE_REPLY_RE.fullmatch(pairs[0][1]):
+    elif keys != ["body"]:
         return False
     return my_pr(cwd, repo, number)
+
 
 
 def decide(command, cwd):

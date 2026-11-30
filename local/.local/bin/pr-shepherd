@@ -44,12 +44,15 @@ tries again.
 Ticked decisions: a run may leave `- [ ] decide: <question> (recommended:
 <option>)` lines in an entry. Ticking one and saving the org file starts
 `--decisions` (pr-shepherd-decisions.path), which runs each entry that has
-ticked decide: lines. A tick means the recommended option, unless the line
-says (chose: ...). The run makes code changes and commits them, writes any
-reply, comment or PR text to a draft under ~/.local/state/pr-shepherd/drafts
-and adds an `approve:` line (claude-publish-guard refuses prose posts in a
-headless run anyway), and rewrites each handled line as `decided`. It pushes
-only when no decide: or approve: line is left open. The same ticked lines
+ticked decide: or approve: lines. A ticked decide: means the recommended
+option, unless the line says (chose: ...); a ticked approve: means post that
+draft. Runs post on PRs I authored on their own (replies, comments, title and
+body edits) after checking every claim with a command, the style rules and
+the timeline; drafts are kept under ~/.local/state/pr-shepherd/drafts. Only
+critical decisions (tradeoffs, scope, pushing back, new issues, closing,
+unprovable claims) become decide: lines, and while one is open nothing for
+that PR is pushed or posted. A run that leaves a decide: or approve: line open
+sends a critical notification, which stays on screen. The same ticked lines
 start at most one run (decisions.json), whether it worked or failed, so saving
 again does not loop; change the lines to retry.
 
@@ -76,7 +79,8 @@ STATE = os.environ.get("PR_SHEPHERD_STATE", f"{HOME}/.local/state/pr-shepherd/se
 LOCKS = os.path.join(os.path.dirname(STATE), "locks")
 DRAFTS = os.path.join(os.path.dirname(STATE), "drafts")
 TRIED = os.path.join(os.path.dirname(STATE), "decisions.json")
-TICKED_RE = re.compile(r"^\s*- \[[xX]\] decide:")
+TICKED_RE = re.compile(r"^\s*- \[[xX]\] (?:decide|approve):")
+OPEN_ITEM_RE = re.compile(r"^\s*- \[ \] (?:decide|approve):")
 CLAUDE = os.environ.get("PR_SHEPHERD_CLAUDE", f"{HOME}/.local/bin/claude")
 ACT = {k for k in os.environ.get("PR_SHEPHERD_ACT", "").replace(" ", "").split(",") if k}
 GLOBS = os.environ.get("WT_GC_GLOBS", "").split()
@@ -100,31 +104,32 @@ DENIED = [
     "Bash(gh pr merge:*)", "Bash(gh pr close:*)", "Bash(gh issue create:*)",
 ]
 
-PROMPT = """You run unattended, started by pr-shepherd. Nobody can answer a question or approve a prompt, and a command that needs approval is refused.
+RULES = """How to work:
+- Nobody can answer a question or approve a prompt, and a command that needs approval is refused. If a command is refused, do not try another way: record it as a decision and stop.
+- Run one simple command per Bash call: no pipes, `;`, `&&` or `cd`. Read files with the Read and Grep tools. `git`, `gh`, `uv run` and `rg` work.
+
+What you do on your own on this PR, which Pablo authored: commits (one per review point or decision), the push to its branch, replies on review threads, comments in the PR conversation, edits of the PR title or body, re-requesting review from past reviewers, and `gh pr ready`. Before you post any text, follow ~/.claude/oss-contributions.md: (1) check every factual claim with a command, and cut or rewrite any claim you cannot prove; (2) review the text against its style rules; (3) check the PR timeline so nothing is posted twice. Write the text to {drafts}/{slug}-<short-name>.md first and post it with `-F body=@<file>`.
+
+Critical decisions are for Pablo, and only these: a design choice with real tradeoffs, a scope change, disagreeing with or pushing back on a maintainer, a new issue, closing anything, and text that needs a claim no command can check. For one of these, do not wait: add `- [ ] decide: <question> (recommended: <option>)` to the entry's Pending, set NEXT: to it, commit the local work, and do not push or post anything for this PR until it is decided, so the push, the replies and the re-request go out together. Decide everything else yourself, with the option you would recommend.
+
+At the end, update the entry: :STATUS:, NEXT:, and a dated Done: line in the Context with what you posted (links) and the proof commands. End with one line of at most 120 characters that says what you did."""
+
+PROMPT = """You run unattended, started by pr-shepherd.
 
 Trigger: {trigger} on {repo}#{number}.
 
 Follow {config}/commands/resume-entry.md with the argument "{slug}". You are in the worktree {worktree}.
 
-Do the routine steps on your own (listed in ~/.claude/oss-contributions.md). When the next step is a decision for Pablo (push back on a reviewer, an open question, a design choice, a PR title or body change, a prose reply, a new issue), do not wait: commit the local work, add `- [ ] decide: <question> (recommended: <option>)` to the entry's Pending, set the NEXT: line to that decision, and stop. While any decision for this PR is open, commit locally but do not push: the push, the replies and the review re-request go out together after Pablo decides. Make one commit per review point. If a command is refused, do not try another way: record it as a decision and stop.
+""" + RULES
 
-End with one line of at most 120 characters that says what you did."""
+DECIDE_PROMPT = """You run unattended, started by pr-shepherd because Pablo ticked lines in the entry "{slug}".
 
-
-DECIDE_PROMPT = """You run unattended, started by pr-shepherd because Pablo ticked decisions in the entry "{slug}". Nobody can answer a question or approve a prompt, and a command that needs approval is refused.
-
-Ticked decisions:
+Ticked lines:
 {ticked}
 
-A ticked line means: take the recommended option, unless the line says (chose: ...), then take that. Read {config}/commands/resume-entry.md and the entry for context, but act only on these decisions. You are in the worktree {worktree}.
+A ticked `decide:` line means: take the recommended option, unless the line says (chose: ...), then take that. A ticked `approve:` line means: post that draft, after the three checks below; fix the draft first if a check fails. Read {config}/commands/resume-entry.md and the entry for context, but act only on these lines. You are in the worktree {worktree}. Rewrite each ticked line as `- [X] decided [YYYY-MM-DD]: <the question>, <what you did>` or `- [X] posted [YYYY-MM-DD]: <what>, <link>`.
 
-- Code, test or docs changes: make them, run the tests, and make one commit per decision.
-- Replies, comments, and PR title or body text: never post them. Write each draft to {drafts}/{slug}-<short-name>.md and add `- [ ] approve: <what> (draft in <path>, post from a session)` to the entry's Pending.
-- Rewrite each ticked line as `- [X] decided [YYYY-MM-DD]: <the question>, <what you did>`.
-- Push only when no `- [ ] decide:` or `- [ ] approve:` line is left open in the entry. Otherwise keep the commits local.
-- Update the :STATUS: and NEXT: lines and add a dated Done: line in the Context.
-
-End with one line of at most 120 characters that says what you did."""
+""" + RULES
 
 
 def open_entries(paths):
@@ -135,18 +140,20 @@ def open_entries(paths):
             lines = open(path).read().split("\n")
         except OSError:
             continue
-        props, is_open, ticked = {}, False, []
+        props, is_open, ticked, open_items = {}, False, [], []
         for line in lines + ["* end"]:
             if re.match(r"^\*+ ", line):
                 m = PR_RE.search(props.get("PR", ""))
                 if is_open and props.get("SLUG") and m:
                     found.append({"slug": props["SLUG"], "repo": m.group(1),
                                   "number": m.group(2), "branch": props.get("BRANCH", ""),
-                                  "org": path, "ticked": ticked})
-                props, is_open, ticked = {}, bool(OPEN_RE.match(line)), []
+                                  "org": path, "ticked": ticked, "open_items": open_items})
+                props, is_open, ticked, open_items = {}, bool(OPEN_RE.match(line)), [], []
                 continue
             if TICKED_RE.match(line):
                 ticked.append(line.strip())
+            elif OPEN_ITEM_RE.match(line):
+                open_items.append(line.strip())
             m = re.match(r"^\s*:(SLUG|PR|BRANCH):\s*(\S+)", line)
             if m and m.group(1) not in props:
                 props[m.group(1)] = m.group(2)
@@ -254,9 +261,11 @@ def sync_worktree(path):
     return ""
 
 
-def notify(title, body):
+def notify(title, body, urgent=False):
+    """Critical notifications stay on screen until dismissed (dunstrc)."""
     try:
-        subprocess.run(["notify-send", title, body], timeout=10)
+        subprocess.run(["notify-send", *(["-u", "critical"] if urgent else []), title, body],
+                       timeout=10)
     except (OSError, subprocess.SubprocessError):
         pass
 
@@ -282,13 +291,13 @@ def run_entry(entry, trigger, ticked=None):
         note = sync_worktree(worktree)
         if note:
             trigger = f"{trigger}. {note}"
+        os.makedirs(DRAFTS, exist_ok=True)
         if ticked:
-            os.makedirs(DRAFTS, exist_ok=True)
             prompt = DECIDE_PROMPT.format(ticked="\n".join(ticked), config=config, slug=slug,
                                           worktree=worktree, drafts=DRAFTS)
         else:
             prompt = PROMPT.format(trigger=trigger, repo=entry["repo"], number=entry["number"],
-                                   config=config, slug=slug, worktree=worktree)
+                                   config=config, slug=slug, worktree=worktree, drafts=DRAFTS)
         dirs = sorted({os.path.dirname(p) for p in ORG_FILES} | {config, DRAFTS})
         cmd = [CLAUDE, "-p", "--name", slug, "--permission-mode", "dontAsk",
                "--max-budget-usd", BUDGET, "--output-format", "json",
@@ -307,7 +316,13 @@ def run_entry(entry, trigger, ticked=None):
     lines = (out.get("result") or "").strip().splitlines()
     summary = lines[-1] if lines else (r.stderr.strip().splitlines() or ["no output"])[-1]
     ok = r.returncode == 0 and not out.get("is_error")
-    notify(f"pr-shepherd: {slug}", summary if ok else f"run failed: {summary}")
+    left = [e for e in open_entries(ORG_FILES) if e["slug"] == slug and e["open_items"]]
+    if not ok:
+        notify(f"pr-shepherd: {slug}", f"run failed: {summary}", urgent=True)
+    elif left:
+        notify(f"pr-shepherd: {slug} needs you", summary, urgent=True)
+    else:
+        notify(f"pr-shepherd: {slug}", summary)
     cost = out.get("total_cost_usd")
     return ok, summary + (f" (${cost:.2f})" if isinstance(cost, (int, float)) else "")
 

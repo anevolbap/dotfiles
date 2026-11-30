@@ -30,13 +30,14 @@ Every projects.org and work.org entry for a PR or issue has a `:SLUG:`, the name
 
 ## Decisions
 
-A step that needs Pablo's decision goes in the entry's `Pending:` as one line, and `NEXT:` points at it:
+Only a critical decision goes to Pablo (definition in `~/.claude/oss-contributions.md`). It goes in the entry's `Pending:` as one line, and `NEXT:` points at it:
 
-- `- [ ] decide: <question> (recommended: <option>)`: a choice. Pablo ticks it to accept the recommended option, or adds `(chose: <option>)` before ticking. Saving the file starts `pr-shepherd --decisions`, which applies it with a headless run.
-- `- [ ] approve: <what> (draft in <path>, post from a session)`: public prose (a reply, a comment, PR title or body). Ticking does nothing; Pablo reviews and posts it from a session.
-- A handled decision becomes `- [X] decided [YYYY-MM-DD]: <question>, <what was done>`.
+- `- [ ] decide: <question> (recommended: <option>)`: Pablo ticks it to accept the recommended option, or adds `(chose: <option>)` before ticking.
+- `- [ ] approve: <what> (draft in <path>)`: a draft that could not be posted on its own. Ticking it means post it.
+- Saving the file with a ticked `decide:` or `approve:` line starts `pr-shepherd --decisions`, which handles it with a headless run.
+- A handled line becomes `- [X] decided [YYYY-MM-DD]: <question>, <what was done>` or `- [X] posted [YYYY-MM-DD]: <what>, <link>`.
 
-While any `decide:` or `approve:` line is open, commits stay local: the push, the replies and the review re-request go out together.
+While any `decide:` or `approve:` line is open, nothing for that PR is pushed or posted: the push, the replies and the review re-request go out together.
 
 ## Keywords
 

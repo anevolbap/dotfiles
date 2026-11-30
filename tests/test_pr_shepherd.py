@@ -89,7 +89,8 @@ class Env:
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
         for name, text in (("gh", FAKE_GH), ("claude", FAKE_CLAUDE),
-                           ("emacsclient", FAKE_EMACSCLIENT), ("notify-send", "#!/bin/sh\n")):
+                           ("emacsclient", FAKE_EMACSCLIENT),
+                           ("notify-send", f'#!/bin/sh\necho "$*" >> {tmp_path}/notify.log\n')):
             (bin_dir / name).write_text(text)
             (bin_dir / name).chmod(0o755)
         clone = tmp_path / "clones" / "widget-kit"
@@ -265,8 +266,11 @@ def test_act_review_starts_a_run_in_the_worktree(env):
     prompt = args[-1]
     assert "1 new review (CHANGES_REQUESTED)" in prompt
     assert f"{env.home}/.claude/commands/resume-entry.md" in prompt
-    assert "commit locally but do not push" in prompt
-    assert "one commit per review point" in prompt
+    assert "do not push or post anything for this PR until it is decided" in prompt
+    assert "one per review point or decision" in prompt
+    assert "one simple command per Bash call" in prompt
+    assert "check every factual claim with a command" in prompt
+    assert str(env.state.parent / "drafts") in prompt
     assert would_run(env.run()) == [] and len(env.calls()) == 1
 
 
@@ -375,8 +379,7 @@ def test_ticked_decision_starts_a_run(env):
     prompt = call["args"][-1]
     assert "- [X] decide: rename x (recommended: keep)" in prompt
     assert "reply text" not in prompt
-    assert "never post them" in prompt
-    assert "Push only when no" in prompt
+    assert "Critical decisions are for Pablo" in prompt
     assert str(env.state.parent / "drafts") in call["args"]
 
 
@@ -405,3 +408,35 @@ def test_poll_prompt_is_unchanged_by_ticks(env):
     tick(env, "- [X] decide: rename x (recommended: keep)")
     env.run("--run-one", "reject-duplicate-dates")
     assert "Trigger: manual run" in env.calls()[0]["args"][-1]
+
+
+def test_ticked_approve_line_starts_a_run(env):
+    tick(env, "- [X] approve: reply to the review (draft in /tmp/x.md, post from a session)")
+    env.run("--decisions")
+    prompt = env.calls()[0]["args"][-1]
+    assert "- [X] approve: reply to the review" in prompt
+    assert "A ticked `approve:` line means: post that draft" in prompt
+
+
+def notifications(env):
+    log = env.dir / "notify.log"
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def test_open_decision_after_a_run_is_critical(env):
+    tick(env, "- [ ] decide: rename x (recommended: keep)")
+    env.run("--run-one", "reject-duplicate-dates")
+    [line] = notifications(env)
+    assert line.startswith("-u critical pr-shepherd: reject-duplicate-dates needs you")
+
+
+def test_finished_run_is_a_normal_notification(env):
+    env.run("--run-one", "reject-duplicate-dates")
+    [line] = notifications(env)
+    assert line.startswith("pr-shepherd: reject-duplicate-dates fixed 2 points")
+
+
+def test_failed_run_is_critical(env):
+    env.env["FAKE_CLAUDE_FAIL"] = "1"
+    env.run("--run-one", "reject-duplicate-dates", expect=1)
+    assert notifications(env)[0].startswith("-u critical pr-shepherd: reject-duplicate-dates run failed")
