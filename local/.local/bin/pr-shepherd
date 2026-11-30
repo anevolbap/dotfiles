@@ -3,6 +3,7 @@
 
     pr-shepherd                 poll every tracked PR (the timer runs this)
     pr-shepherd --run-one SLUG  start one headless run for that entry now
+    pr-shepherd --decisions     apply the decide: lines I ticked (the path unit runs this)
 
 Reads open entries (TODO, ONGOING, PAUSED) that have a :SLUG: and a GitHub
 :PR: in projects.org and work.org. For each PR it fetches over the REST API:
@@ -40,6 +41,18 @@ A run:
 A run that is skipped or fails does not update seen.json, so the next poll
 tries again.
 
+Ticked decisions: a run may leave `- [ ] decide: <question> (recommended:
+<option>)` lines in an entry. Ticking one and saving the org file starts
+`--decisions` (pr-shepherd-decisions.path), which runs each entry that has
+ticked decide: lines. A tick means the recommended option, unless the line
+says (chose: ...). The run makes code changes and commits them, writes any
+reply, comment or PR text to a draft under ~/.local/state/pr-shepherd/drafts
+and adds an `approve:` line (claude-publish-guard refuses prose posts in a
+headless run anyway), and rewrites each handled line as `decided`. It pushes
+only when no decide: or approve: line is left open. The same ticked lines
+start at most one run (decisions.json), whether it worked or failed, so saving
+again does not loop; change the lines to retry.
+
 PR_SHEPHERD_ORG_FILES (colon-separated), PR_SHEPHERD_STATE and
 PR_SHEPHERD_CLAUDE override the inputs (tests). Output goes to the journal:
 journalctl --user -u pr-shepherd
@@ -61,6 +74,9 @@ ORG_FILES = os.environ.get(
 ).split(":")
 STATE = os.environ.get("PR_SHEPHERD_STATE", f"{HOME}/.local/state/pr-shepherd/seen.json")
 LOCKS = os.path.join(os.path.dirname(STATE), "locks")
+DRAFTS = os.path.join(os.path.dirname(STATE), "drafts")
+TRIED = os.path.join(os.path.dirname(STATE), "decisions.json")
+TICKED_RE = re.compile(r"^\s*- \[[xX]\] decide:")
 CLAUDE = os.environ.get("PR_SHEPHERD_CLAUDE", f"{HOME}/.local/bin/claude")
 ACT = {k for k in os.environ.get("PR_SHEPHERD_ACT", "").replace(" ", "").split(",") if k}
 GLOBS = os.environ.get("WT_GC_GLOBS", "").split()
@@ -95,6 +111,22 @@ Do the routine steps on your own (listed in ~/.claude/oss-contributions.md). Whe
 End with one line of at most 120 characters that says what you did."""
 
 
+DECIDE_PROMPT = """You run unattended, started by pr-shepherd because Pablo ticked decisions in the entry "{slug}". Nobody can answer a question or approve a prompt, and a command that needs approval is refused.
+
+Ticked decisions:
+{ticked}
+
+A ticked line means: take the recommended option, unless the line says (chose: ...), then take that. Read {config}/commands/resume-entry.md and the entry for context, but act only on these decisions. You are in the worktree {worktree}.
+
+- Code, test or docs changes: make them, run the tests, and make one commit per decision.
+- Replies, comments, and PR title or body text: never post them. Write each draft to {drafts}/{slug}-<short-name>.md and add `- [ ] approve: <what> (draft in <path>, post from a session)` to the entry's Pending.
+- Rewrite each ticked line as `- [X] decided [YYYY-MM-DD]: <the question>, <what you did>`.
+- Push only when no `- [ ] decide:` or `- [ ] approve:` line is left open in the entry. Otherwise keep the commits local.
+- Update the :STATUS: and NEXT: lines and add a dated Done: line in the Context.
+
+End with one line of at most 120 characters that says what you did."""
+
+
 def open_entries(paths):
     """Open entries with a :SLUG: and a GitHub :PR:, as dicts."""
     found = []
@@ -103,16 +135,18 @@ def open_entries(paths):
             lines = open(path).read().split("\n")
         except OSError:
             continue
-        props, is_open = {}, False
+        props, is_open, ticked = {}, False, []
         for line in lines + ["* end"]:
             if re.match(r"^\*+ ", line):
                 m = PR_RE.search(props.get("PR", ""))
                 if is_open and props.get("SLUG") and m:
                     found.append({"slug": props["SLUG"], "repo": m.group(1),
                                   "number": m.group(2), "branch": props.get("BRANCH", ""),
-                                  "org": path})
-                props, is_open = {}, bool(OPEN_RE.match(line))
+                                  "org": path, "ticked": ticked})
+                props, is_open, ticked = {}, bool(OPEN_RE.match(line)), []
                 continue
+            if TICKED_RE.match(line):
+                ticked.append(line.strip())
             m = re.match(r"^\s*:(SLUG|PR|BRANCH):\s*(\S+)", line)
             if m and m.group(1) not in props:
                 props[m.group(1)] = m.group(2)
@@ -227,8 +261,9 @@ def notify(title, body):
         pass
 
 
-def run_entry(entry, trigger):
-    """Start one headless run for the entry. Returns (ok, message)."""
+def run_entry(entry, trigger, ticked=None):
+    """Start one headless run for the entry; with `ticked`, apply those
+    decisions instead of following the trigger. Returns (ok, message)."""
     slug = entry["slug"]
     if not entry["branch"]:
         return False, "no :BRANCH: in the entry"
@@ -247,9 +282,14 @@ def run_entry(entry, trigger):
         note = sync_worktree(worktree)
         if note:
             trigger = f"{trigger}. {note}"
-        prompt = PROMPT.format(trigger=trigger, repo=entry["repo"], number=entry["number"],
-                               config=config, slug=slug, worktree=worktree)
-        dirs = sorted({os.path.dirname(p) for p in ORG_FILES} | {config})
+        if ticked:
+            os.makedirs(DRAFTS, exist_ok=True)
+            prompt = DECIDE_PROMPT.format(ticked="\n".join(ticked), config=config, slug=slug,
+                                          worktree=worktree, drafts=DRAFTS)
+        else:
+            prompt = PROMPT.format(trigger=trigger, repo=entry["repo"], number=entry["number"],
+                                   config=config, slug=slug, worktree=worktree)
+        dirs = sorted({os.path.dirname(p) for p in ORG_FILES} | {config, DRAFTS})
         cmd = [CLAUDE, "-p", "--name", slug, "--permission-mode", "dontAsk",
                "--max-budget-usd", BUDGET, "--output-format", "json",
                "--add-dir", *dirs, "--allowedTools", *ALLOWED,
@@ -282,9 +322,35 @@ def run_one(slug):
     return 0 if ok else 1
 
 
+def decisions():
+    """Run every entry whose ticked decide: lines were not tried yet."""
+    pending = [e for e in open_entries(ORG_FILES) if e["ticked"]]
+    if not pending:
+        return 0
+    try:
+        tried = json.load(open(TRIED))
+    except (OSError, ValueError):
+        tried = {}
+    for entry in pending:
+        slug = entry["slug"]
+        if tried.get(slug) == entry["ticked"]:
+            print(f"skip {slug}: a run already handled these ticked lines; change them to retry")
+            continue
+        ok, msg = run_entry(entry, "ticked decisions", ticked=entry["ticked"])
+        print(f"{'decided' if ok else 'decision run failed'} {slug}: {msg}")
+        if not msg.startswith(("unsaved changes", "another run holds")):
+            tried[slug] = entry["ticked"]
+    os.makedirs(os.path.dirname(TRIED), exist_ok=True)
+    with open(TRIED, "w") as f:
+        json.dump(tried, f, indent=1)
+    return 0
+
+
 def main(argv):
     if argv[:1] == ["--run-one"] and len(argv) == 2:
         return run_one(argv[1])
+    if argv == ["--decisions"]:
+        return decisions()
     if argv:
         print(__doc__.split("\n\n")[1])
         return 2

@@ -28,6 +28,16 @@ Every projects.org and work.org entry for a PR or issue has a `:SLUG:`, the name
 - A follow-up (a new issue or PR that comes out of this work) always gets its own entry with its own slug and `:PARENT: <parent slug>`. Do not fold it into the parent entry. Add a `Done:` bullet in the parent that names the follow-up slug.
 - Name the session after the slug: suggest `/rename <slug>` when an entry is created or resumed.
 
+## Decisions
+
+A step that needs Pablo's decision goes in the entry's `Pending:` as one line, and `NEXT:` points at it:
+
+- `- [ ] decide: <question> (recommended: <option>)`: a choice. Pablo ticks it to accept the recommended option, or adds `(chose: <option>)` before ticking. Saving the file starts `pr-shepherd --decisions`, which applies it with a headless run.
+- `- [ ] approve: <what> (draft in <path>, post from a session)`: public prose (a reply, a comment, PR title or body). Ticking does nothing; Pablo reviews and posts it from a session.
+- A handled decision becomes `- [X] decided [YYYY-MM-DD]: <question>, <what was done>`.
+
+While any `decide:` or `approve:` line is open, commits stay local: the push, the replies and the review re-request go out together.
+
 ## Keywords
 
 - `projects.org` (`#+TODO: TODO ONGOING PAUSED | DONE MERGED CANCELLED`): TODO not started, ONGOING in progress, PAUSED parked. Finish as MERGED (PR merged or issue closed) or DONE (personal work), CANCELLED if dropped.

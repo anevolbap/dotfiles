@@ -347,3 +347,61 @@ def test_run_fast_forwards_a_clean_worktree(env):
     (env.worktree / "wip.txt").write_text("x")
     env.run("--run-one", "reject-duplicate-dates")
     assert "uncommitted changes and was not synced" in env.calls()[1]["args"][-1]
+
+
+# Ticked decisions
+
+
+def tick(env, *lines):
+    text = env.org.read_text().replace("NEXT: wait for review.",
+                                       "\n".join(lines) + "\nNEXT: wait for review.", 1)
+    env.org.write_text(text)
+
+
+def test_decisions_without_ticks_do_nothing(env):
+    tick(env, "- [ ] decide: rename x (recommended: keep)",
+         "- [X] decided [2026-11-29]: older question, done")
+    env.run("--decisions")
+    assert env.calls() == []
+
+
+def test_ticked_decision_starts_a_run(env):
+    tick(env, "- [X] decide: rename x (recommended: keep)",
+         "- [ ] decide: reply text (recommended: short)")
+    out = env.run("--decisions")
+    assert "decided reject-duplicate-dates: fixed 2 points" in out
+    [call] = env.calls()
+    assert call["cwd"] == str(env.worktree)
+    prompt = call["args"][-1]
+    assert "- [X] decide: rename x (recommended: keep)" in prompt
+    assert "reply text" not in prompt
+    assert "never post them" in prompt
+    assert "Push only when no" in prompt
+    assert str(env.state.parent / "drafts") in call["args"]
+
+
+def test_same_ticks_run_once(env):
+    tick(env, "- [X] decide: rename x (recommended: keep)")
+    env.env["FAKE_CLAUDE_FAIL"] = "1"
+    assert "decision run failed" in env.run("--decisions")
+    assert "skip reject-duplicate-dates" in env.run("--decisions")
+    assert len(env.calls()) == 1
+    tick(env, "- [X] decide: and another (chose: drop it)")
+    del env.env["FAKE_CLAUDE_FAIL"]
+    assert "decided reject-duplicate-dates" in env.run("--decisions")
+    assert len(env.calls()) == 2
+
+
+def test_unsaved_skip_does_not_count_as_a_try(env):
+    tick(env, "- [X] decide: rename x (recommended: keep)")
+    env.env["FAKE_UNSAVED"] = "1"
+    assert "unsaved changes" in env.run("--decisions")
+    del env.env["FAKE_UNSAVED"]
+    assert "decided reject-duplicate-dates" in env.run("--decisions")
+    assert len(env.calls()) == 1
+
+
+def test_poll_prompt_is_unchanged_by_ticks(env):
+    tick(env, "- [X] decide: rename x (recommended: keep)")
+    env.run("--run-one", "reject-duplicate-dates")
+    assert "Trigger: manual run" in env.calls()[0]["args"][-1]

@@ -1,0 +1,12 @@
+[Unit]
+Description=Apply ticked decide: lines with a headless run per entry
+
+[Service]
+Type=oneshot
+# WT_GC_GLOBS (the clones to search for a worktree) comes from the wt-gc
+# setting.
+EnvironmentFile=-%h/.config/wt-gc.env
+ExecStart=%h/.local/bin/pr-shepherd --decisions
+# One 45-minute run per entry with ticked lines.
+TimeoutStartSec=3h
+# Output goes to the journal: journalctl --user -u pr-shepherd-decisions

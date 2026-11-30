@@ -1,0 +1,13 @@
+[Unit]
+Description=Apply the decide: lines ticked in projects.org or work.org when either file is saved
+
+[Path]
+# Fires on every save, including the runs' own edits. pr-shepherd --decisions
+# exits at once unless an open entry has a ticked decide: line it has not
+# tried yet.
+PathChanged=%h/Documents/org/projects.org
+PathChanged=%h/Documents/work/org/work.org
+Unit=pr-shepherd-decisions.service
+
+[Install]
+WantedBy=default.target
