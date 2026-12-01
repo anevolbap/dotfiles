@@ -1,0 +1,8 @@
+// apt-space-guard: stop apt before dpkg runs when the packages will not fit
+// on /. Installed by `make apt-hook` (dotfiles system/apt/).
+//
+// Exit 10 from the guard stops apt. Any other status, a missing script (127)
+// included, lets apt go on, so the guard cannot lock apt out.
+// Skip it for one run: sudo apt -o StorageGuard::Disable=true <command>
+DPkg::Pre-Install-Pkgs { "/usr/local/sbin/apt-space-guard || test $? -ne 10"; };
+DPkg::Tools::Options::/usr/local/sbin/apt-space-guard::Version "2";

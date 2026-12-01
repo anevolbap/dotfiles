@@ -1,0 +1,105 @@
+#!/usr/bin/python3
+"""
+apt-space-guard: stop apt before dpkg runs when the packages will not fit on /.
+
+apt runs it as a DPkg::Pre-Install-Pkgs hook (see 99apt-space-guard), after
+the download and before dpkg touches anything.  With protocol version 2 apt
+sends its configuration and one line per package action on stdin; every
+action that unpacks a .deb names the file.  The guard adds up:
+
+    growth  installed size of the new .debs minus that of the versions they replace
+    unpack  installed size of the biggest .deb (dpkg writes it next to the old files)
+    margin  256M for the initramfs, triggers and logs
+
+and stops apt (exit 10) when that is more than the free space on /.  Stopping
+here leaves nothing half installed, unlike running out of space inside dpkg.
+
+The guard never blocks apt because of its own problem: a missing tool, input
+it cannot read, or a bug all exit 0 with a warning.  To skip it for one run:
+
+    sudo apt -o StorageGuard::Disable=true install <pkg>
+
+Installed by `make apt-hook` as a root-owned copy in /usr/local/sbin, since
+apt runs it as root.  Standalone on purpose: it imports nothing from $HOME.
+"""
+
+import subprocess
+import sys
+from urllib.parse import unquote
+
+BLOCK = 10  # the only exit status that stops apt (see 99apt-space-guard)
+MARGIN = 256 * 1024 ** 2
+DISABLE = "StorageGuard::Disable"
+
+
+def run(cmd):
+    return subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=60).stdout
+
+
+def human(n):
+    for unit in ("B", "K", "M", "G"):
+        if abs(n) < 1024:
+            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024
+    return f"{n:.1f}T"
+
+
+def parse(text):
+    """Version 2 input -> (config dict, [(package, old version, .deb path)])."""
+    lines = text.split("\n")
+    if not lines or lines[0].strip() != "VERSION 2":
+        raise ValueError(f"expected 'VERSION 2', got {lines[0][:40]!r}")
+    config, i = {}, 1
+    while i < len(lines) and lines[i]:
+        key, _, value = lines[i].partition("=")
+        config[unquote(key)] = unquote(value)
+        i += 1
+    debs = []
+    for line in lines[i + 1:]:
+        fields = line.split()
+        if len(fields) >= 5 and fields[4].endswith(".deb"):
+            debs.append((fields[0], fields[1], fields[4]))
+    return config, debs
+
+
+def guard(text):
+    """Return (exit status, message)."""
+    config, debs = parse(text)
+    if config.get(DISABLE, "").lower() in ("1", "true", "yes"):
+        return 0, f"apt-space-guard: skipped ({DISABLE})"
+    if not debs:
+        return 0, ""  # only configuring or removing: nothing to unpack
+    new = [int(run(["dpkg-deb", "-f", deb, "Installed-Size"]).strip()) * 1024
+           for _, _, deb in debs]
+    old = 0
+    for pkg, old_version, _ in debs:
+        if old_version != "-":
+            sizes = run(["dpkg-query", "-W", "-f=${Installed-Size}\n", pkg]).split()
+            old += int(sizes[0]) * 1024 if sizes and sizes[0].isdecimal() else 0
+    growth = max(0, sum(new) - old)
+    need = growth + max(new) + MARGIN
+    free = int(run(["df", "-B1", "--output=avail", "/"]).split()[-1])
+    if need <= free:
+        return 0, ""
+    return BLOCK, (
+        f"apt-space-guard: stopped apt before dpkg ran, nothing was changed.\n"
+        f"  {len(debs)} packages need about {human(need)} on / "
+        f"(growth {human(growth)}, unpack {human(max(new))}, margin {human(MARGIN)}), "
+        f"only {human(free)} free.\n"
+        f"  Free space first: storage-doctor --packages, sudo journalctl --vacuum-size=100M.\n"
+        f"  The .debs stay in /var/cache/apt/archives; sudo apt-get clean removes them.\n"
+        f"  To run anyway: sudo apt -o {DISABLE}=true <same command>")
+
+
+def main():
+    try:
+        status, message = guard(sys.stdin.read())
+    except Exception as e:  # never block apt because of the guard itself
+        status, message = 0, f"apt-space-guard: could not check, letting apt go on ({e})"
+    if message:
+        print(message, file=sys.stderr)
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())
