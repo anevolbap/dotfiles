@@ -236,8 +236,53 @@ def test_crash_outside_the_checks_exits_3_and_notifies(machine):
     assert "notify-send -u critical -a storage-doctor storage-doctor crashed" in calls
 
 
+CHECK_NAMES = ["space", "upgrade", "dpkg", "apt-cache", "journal", "kernels", "tmp"]
+
+
+def test_help_and_list_document_every_check(machine):
+    p, _ = machine("--help")
+    assert p.returncode == 0
+    for name in CHECK_NAMES:
+        assert f"\n  {name:<10} " in p.stdout, name
+    assert "exit status:" in p.stdout
+    p, calls = machine("--list")
+    assert p.returncode == 0 and calls == ""  # explains, runs nothing
+    for name in CHECK_NAMES:
+        assert f"\n{name}: " in "\n" + p.stdout, name
+    assert "dpkg unpacks it next to the old files" in p.stdout
+
+
+def test_only_runs_the_named_checks(machine):
+    p, calls = machine("--only", "space,upgrade")
+    checks = {l.split()[1] for l in p.stdout.splitlines() if not l.startswith(" ")}
+    assert checks == {"space", "upgrade"}
+    assert "dpkg-query" not in calls and "journalctl" not in calls
+
+
+def test_skip_leaves_out_the_named_checks(machine):
+    p, calls = machine("--skip", "tmp,journal")
+    checks = {l.split()[1] for l in p.stdout.splitlines() if not l.startswith(" ")}
+    assert checks == set(CHECK_NAMES) - {"tmp", "journal"}
+    assert "journalctl" not in calls
+
+
+def test_quiet_prints_only_what_needs_attention(machine):
+    p, _ = machine("--quiet")
+    assert p.returncode == 0 and p.stdout == ""
+    p, _ = machine("-q", **{"dpkg-query": "iU  zstd\n"})
+    assert p.stdout.startswith("CRIT  dpkg ")
+    assert "ok    " not in p.stdout
+
+
+def test_error_row_says_how_to_rerun_the_check(machine):
+    p, _ = machine(**{"journalctl": ""})
+    assert "fix: run: storage-doctor --only journal" in p.stdout
+
+
 @pytest.mark.parametrize("args", [["--warn", "90", "--crit", "80"], ["--warn", "0"],
-                                  ["--crit", "101"], ["--no-such-flag"]])
+                                  ["--crit", "101"], ["--no-such-flag"],
+                                  ["--only", "bogus"], ["--only", "space", "--skip", "tmp"],
+                                  ["--skip", ",".join(CHECK_NAMES)]])
 def test_bad_command_line_exits_64(machine, args):
     p, _ = machine(*args)
     assert p.returncode == 64, p.stderr

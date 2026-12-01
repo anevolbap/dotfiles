@@ -5,25 +5,34 @@ storage-doctor: check the disks before they fill up and break an upgrade.
 The root partition is small and holds /usr, /var, /boot and /tmp.  When it
 reaches 100%, apt stops halfway through an upgrade and leaves packages
 unpacked but not configured.  This script reads the state, changes nothing,
-and prints one line per check with the command that fixes it:
+and prints one line per check with the command that fixes it.  Needs no root.
+"""
 
-    space      used space and inodes on / and /home
-    upgrade    free space on / against what the pending apt upgrade needs
-    dpkg       packages left unpacked or half configured
-    apt-cache  downloaded .deb files in /var/cache/apt/archives
-    journal    size of the systemd journal
-    kernels    kernels other than the running and the newest one
-    tmp        large entries in /tmp (on /, unlike ~/tmp)
+# The help text after the options; the check list is filled in from CHECKS.
+EPILOG = """\
+checks (storage-doctor --list explains each one):
+{checks}
 
-    storage-doctor              all checks
-    storage-doctor --packages   also list large packages not used since install
-    storage-doctor --notify     desktop notification when a check warns (for the timer)
+examples:
+  storage-doctor                      all checks
+  storage-doctor --quiet              only what needs attention
+  storage-doctor --only space,upgrade before an apt upgrade
+  storage-doctor --packages           also list large packages not used since install
+  storage-doctor --notify             popup when something needs attention (the timer)
 
-A check whose tool is not installed is skipped.  A check whose tool gives
-output it cannot read reports ERR: it never guesses ok.
+results:
+  ok     nothing to do           skip   the tool is not installed
+  warn   act soon                CRIT   act now
+  ERR    the check could not run: its tool gave output it cannot read.
+         It never guesses ok.
 
-Exit status: 0 all ok, 1 a warning, 2 critical, 3 a check could not run,
-64 bad command line.  Needs no root.
+exit status:
+  0 all ok or skipped, 1 a warning, 2 critical, 3 a check could not run,
+  64 bad command line
+
+timer:
+  storage-doctor.timer runs "storage-doctor --notify" every day at 11:00.
+  Output: journalctl --user -u storage-doctor
 """
 
 import argparse
@@ -32,6 +41,7 @@ import os
 import re
 import subprocess
 import sys
+import textwrap
 import time
 import traceback
 
@@ -291,9 +301,9 @@ def run_check(fn, args):
     except Missing as e:
         return [(SKIP, name, str(e), None)]
     except Broken as e:
-        return [(ERROR, name, str(e), None)]
+        return [(ERROR, name, str(e), f"run: storage-doctor --only {name}")]
     except Exception as e:  # a bug in this script: report it, keep the other checks
-        return [(ERROR, name, f"{type(e).__name__}: {e}", None)]
+        return [(ERROR, name, f"{type(e).__name__}: {e}", f"run: storage-doctor --only {name}")]
     if not rows:
         return [(ERROR, name, "check returned nothing", None)]
     return [(level, name, msg, fix) for level, msg, fix in rows]
@@ -366,38 +376,90 @@ def percent(text):
     return n
 
 
+def summary(fn):
+    return fn.__doc__.strip().splitlines()[0]
+
+
+def print_list():
+    """--list: the full docstring of every check."""
+    for fn in CHECKS:
+        doc = textwrap.dedent(fn.__doc__).strip().splitlines()
+        print(f"{check_name(fn)}: {doc[0]}")
+        print("\n".join(f"    {l}" if l else "" for l in doc[1:]).rstrip())
+        print()
+
+
+def names(text):
+    known = [check_name(fn) for fn in CHECKS]
+    picked = [n.strip() for n in text.split(",") if n.strip()]
+    unknown = [n for n in picked if n not in known]
+    if unknown or not picked:
+        raise argparse.ArgumentTypeError(
+            f"unknown check {', '.join(unknown) or repr(text)}; choose from {', '.join(known)}")
+    return picked
+
+
 def main():
-    ap = Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    checks = "\n".join(f"  {check_name(fn):<10} {summary(fn)}" for fn in CHECKS)
+    ap = Parser(description=__doc__, epilog=EPILOG.format(checks=checks),
+                formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--list", action="store_true",
+                    help="explain every check (what, why, thresholds) and exit")
+    pick = ap.add_mutually_exclusive_group()
+    pick.add_argument("--only", type=names, metavar="CHECKS",
+                      help="run only these checks, comma separated (e.g. space,upgrade)")
+    pick.add_argument("--skip", type=names, metavar="CHECKS",
+                      help="run all checks except these, comma separated")
+    ap.add_argument("-q", "--quiet", action="store_true",
+                    help="print only warnings, critical results and errors")
     ap.add_argument("--packages", action="store_true",
                     help="also list large packages not used since install (slower)")
     ap.add_argument("--notify", action="store_true",
                     help="send a desktop notification when a check warns or fails")
-    ap.add_argument("--warn", type=percent, default=85, help="warn at this %% used (default 85)")
-    ap.add_argument("--crit", type=percent, default=95, help="critical at this %% used (default 95)")
+    ap.add_argument("--warn", type=percent, default=85, metavar="PCT",
+                    help="space check: warn at this %% used (default 85)")
+    ap.add_argument("--crit", type=percent, default=95, metavar="PCT",
+                    help="space check: critical at this %% used (default 95)")
     args = ap.parse_args()
     if args.warn >= args.crit:
         ap.error(f"--warn ({args.warn}) must be lower than --crit ({args.crit})")
+    if args.list:
+        print_list()
+        return
 
+    selected = [fn for fn in CHECKS
+                if (not args.only or check_name(fn) in args.only)
+                and not (args.skip and check_name(fn) in args.skip)]
+    if not selected:
+        ap.error("--skip leaves no check to run")
     try:
-        results = [row for fn in CHECKS for row in run_check(fn, args)]
-        for level, name, msg, fix in results:
-            print(f"{LABEL[level]:<4}  {name:<9} {msg}")
-            if fix:
-                print(f"{'':16}fix: {fix}")
-        if args.packages:
-            unused_packages()
+        worst = report(selected, args)
     except Exception:
-        # Outside any check (output, --packages): say so and fail the timer run.
+        # A bug outside any check: say so, and fail the timer run (exit 1
+        # from an uncaught exception would count as a warning, a success).
         traceback.print_exc()
         if args.notify:
             notify("storage-doctor crashed", "journalctl --user -u storage-doctor", True)
         raise SystemExit(ERROR) from None
+    raise SystemExit(worst)
 
-    worst = max(OK, *(r[0] for r in results))
+
+def report(selected, args):
+    """Run the checks, print them, notify; return the worst level."""
+    results = [row for fn in selected for row in run_check(fn, args)]
+    for level, name, msg, fix in results:
+        if args.quiet and level <= OK:
+            continue
+        print(f"{LABEL[level]:<4}  {name:<9} {msg}")
+        if fix:
+            print(f"{'':16}fix: {fix}")
+    if args.packages:
+        unused_packages()
+    worst = max([OK, *(r[0] for r in results)])
     if args.notify and worst > OK:
         bad = [r for r in results if r[0] > OK]
         notify("Disk space", "\n".join(f"{r[1]}: {r[2]}" for r in bad), worst >= CRIT)
-    raise SystemExit(worst)
+    return worst
 
 
 if __name__ == "__main__":
