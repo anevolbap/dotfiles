@@ -62,7 +62,7 @@ orderless, consult, embark, corfu, and cape. Python uses eglot with the
 - `osd`: changes volume or brightness and shows the level in a dunst popup.
 - `roam-problem`: writes a problem and fix note into org-roam (`$ROAM_DIR`, default `~/org/roam-notes`).
 - `sleep-doctor`: finds out why a resume from suspend ended in a black screen.
-- `storage-doctor`: checks free space on `/` and `/home`, room for the pending apt upgrade, half-configured packages, apt cache, journal, old kernels and `/tmp`. `--packages` lists large packages not used since install. A daily user timer runs it with `--notify`.
+- `storage-doctor`: checks free space on `/` and `/home`, room for the pending apt upgrade, half-configured packages, apt cache, journal, old kernels and `/tmp`. `--packages` lists large packages not used since install. A daily user timer runs it with `--notify`. See [docs/storage-doctor.md](docs/storage-doctor.md).
 
 ### systemd user units
 
