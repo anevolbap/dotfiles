@@ -183,6 +183,23 @@ def test_doctor_lists_and_dispatches():
     assert p.returncode == 0 and "storage-doctor" in p.stdout
 
 
+@pytest.mark.parametrize("name", ["storage-doctor", "sleep-doctor"])
+def test_doctor_found_through_a_symlink(tmp_path, name):
+    # stow links each file on its own; Python finds doctorlib next to the
+    # real file, so a symlink in a directory without it still works.
+    (tmp_path / name).symlink_to(BIN / name)
+    p = subprocess.run([str(tmp_path / name), "--help"], capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+
+
+@pytest.mark.parametrize("name", ["storage-doctor", "sleep-doctor"])
+def test_doctor_without_doctorlib_exits_3(tmp_path, name):
+    shutil.copy(BIN / name, tmp_path / name)
+    p = subprocess.run([str(tmp_path / name), "--help"], capture_output=True, text=True)
+    assert p.returncode == 3
+    assert "cannot import doctorlib" in p.stderr
+
+
 def test_doctor_unknown_name():
     p = doctor("nope")
     assert p.returncode == 64

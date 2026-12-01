@@ -36,7 +36,6 @@ timer:
 """
 
 import argparse
-import contextlib
 import os
 import re
 import subprocess
@@ -45,38 +44,17 @@ import textwrap
 import time
 import traceback
 
+try:
+    import doctorlib
+    from doctorlib import Broken, Missing, Parser, run
+except ImportError as e:  # exit 3: "could not run", not 1, which the timer counts as ok
+    print(f"storage-doctor: cannot import doctorlib ({e}); run make local", file=sys.stderr)
+    sys.exit(3)
+
 # Result levels.  The exit status is the worst level; skip counts as ok.
 SKIP, OK, WARN, CRIT, ERROR = -1, 0, 1, 2, 3
 LABEL = {SKIP: "skip", OK: "ok", WARN: "warn", CRIT: "CRIT", ERROR: "ERR"}
-EX_USAGE = 64  # bad command line; 2 is taken by "critical"
-TIMEOUT = 60
 MB = 1024 ** 2
-
-
-class Missing(Exception):
-    """A tool the check needs is not installed: the check is skipped."""
-
-
-class Broken(Exception):
-    """A tool ran but its output cannot be trusted: the check is an error."""
-
-
-def run(cmd):
-    """Return the stdout of cmd.
-
-    The exit status is ignored on purpose: du exits 1 whenever one directory
-    is unreadable, which is normal.  Callers must treat output they cannot
-    parse as Broken, never as "nothing found".
-    """
-    env = dict(os.environ, LC_ALL="C")
-    try:
-        p = subprocess.run(cmd, capture_output=True, text=True, errors="surrogateescape",
-                           check=False, env=env, timeout=TIMEOUT)
-    except FileNotFoundError:
-        raise Missing(f"{cmd[0]} not found") from None
-    except subprocess.TimeoutExpired:
-        raise Broken(f"{cmd[0]} timed out after {TIMEOUT}s") from None
-    return p.stdout
 
 
 def human(n):
@@ -356,19 +334,6 @@ def unused_packages(min_mb=40, grace_days=2, min_age_days=30):
           "  apt-cache rdepends --installed <lib>.  Simulate first: apt-get -s --auto-remove purge <pkg>")
 
 
-def notify(summary, body, urgent):
-    """Desktop notification.  Never fails the run: no display is not an error."""
-    with contextlib.suppress(Missing, Broken):
-        run(["notify-send", "-u", "critical" if urgent else "normal",
-             "-a", "storage-doctor", summary, body])
-
-
-class Parser(argparse.ArgumentParser):
-    def error(self, message):
-        self.print_usage(sys.stderr)
-        self.exit(EX_USAGE, f"{self.prog}: error: {message}\n")
-
-
 def percent(text):
     n = int(text)
     if not 1 <= n <= 100:
@@ -442,7 +407,7 @@ def main():
         # from an uncaught exception would count as a warning, a success).
         traceback.print_exc()
         if args.notify:
-            notify("storage-doctor crashed", "journalctl --user -u storage-doctor", True)
+            doctorlib.notify("storage-doctor", "storage-doctor crashed", "journalctl --user -u storage-doctor", True)
         raise SystemExit(ERROR) from None
     raise SystemExit(worst)
 
@@ -464,7 +429,7 @@ def report(selected, args):
     worst = max([OK, *(r[0] for r in results)])
     if args.notify and worst > OK:
         bad = [r for r in results if r[0] > OK]
-        notify("Disk space", "\n".join(f"{r[1]}: {r[2]}" for r in bad), worst >= CRIT)
+        doctorlib.notify("storage-doctor", "Disk space", "\n".join(f"{r[1]}: {r[2]}" for r in bad), worst >= CRIT)
     return worst
 
 

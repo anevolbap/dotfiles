@@ -35,13 +35,17 @@ import argparse
 import contextlib
 import io
 import json
-import os
 import re
-import shutil
 import subprocess
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
+
+try:
+    from doctorlib import Parser, ask_agent, machine_context, read
+except ImportError as e:  # exit 3: "could not run", not 1, which a timer counts as ok
+    print(f"sleep-doctor: cannot import doctorlib ({e}); run make local", file=sys.stderr)
+    sys.exit(3)
 
 # Lines worth quoting from the window after a resume, most specific first.
 MARKERS = [
@@ -67,13 +71,6 @@ def run(cmd):
     except FileNotFoundError:
         return ""
     return p.stdout
-
-
-def read(path, default=""):
-    try:
-        return Path(path).read_text().strip()
-    except OSError:
-        return default
 
 
 def stamp(usec):
@@ -337,35 +334,6 @@ your claims you checked on this machine and which are guesses.
 """
 
 
-def machine_context():
-    """One line describing the machine, so the agent does not have to ask."""
-    distro = ""
-    for line in read("/etc/os-release").splitlines():
-        if line.startswith("PRETTY_NAME="):
-            distro = line.split("=", 1)[1].strip('"')
-    modules = read("/proc/modules")
-    drivers = [d for d in ("amdgpu", "i915", "nouveau", "nvidia")
-               if re.search(rf"^{d} ", modules, re.M)]
-    return ", ".join([
-        distro or "unknown distro",
-        f"kernel {read('/proc/sys/kernel/osrelease')}",
-        os.environ.get("XDG_CURRENT_DESKTOP", "unknown desktop"),
-        os.environ.get("XDG_SESSION_TYPE", "unknown session type"),
-        f"gpu driver {'/'.join(drivers) or 'unknown'}",
-    ])
-
-
-def ask_agent(report):
-    """Hand the report to claude -p and let its answer go straight to the terminal."""
-    claude = shutil.which("claude")
-    if not claude:
-        print(report)
-        sys.exit("claude is not on PATH, so the report above went nowhere")
-    prompt = AGENT_PROMPT.format(machine=machine_context())
-    return subprocess.run([claude, "-p", prompt], input=report,
-                          text=True, check=False).returncode
-
-
 def build_report(args):
     bs = boots(args.boots)
     print(f"Sleep cycles over the last {len(bs)} boot(s)\n")
@@ -375,7 +343,7 @@ def build_report(args):
 
 
 def main():
-    ap = argparse.ArgumentParser(
+    ap = Parser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-n", "--boots", type=int, default=5,
                     help="how many boots to walk (default 5)")
@@ -407,7 +375,7 @@ def main():
     print(f"sent {buf.getvalue().count(chr(10))} lines to claude, "
           f"same as: sleep-doctor -n {args.boots} -v --tail {args.tail}\n",
           flush=True)
-    sys.exit(ask_agent(buf.getvalue()))
+    sys.exit(ask_agent(AGENT_PROMPT.format(machine=machine_context()), buf.getvalue()))
 
 
 if __name__ == "__main__":
