@@ -19,6 +19,8 @@ examples:
   storage-doctor --only space,upgrade before an apt upgrade
   storage-doctor --packages           also list large packages not used since install
   storage-doctor --notify             popup when something needs attention (the timer)
+  storage-doctor --json | jq .worst   the same report as JSON
+  storage-doctor --agent              ask claude what to remove (it reads, you run)
 
 results:
   ok     nothing to do           skip   the tool is not installed
@@ -36,6 +38,8 @@ timer:
 """
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import re
@@ -56,6 +60,7 @@ except ImportError as e:  # exit 3: "could not run", not 1, which the timer coun
 # Result levels.  The exit status is the worst level; skip counts as ok.
 SKIP, OK, WARN, CRIT, ERROR = -1, 0, 1, 2, 3
 LABEL = {SKIP: "skip", OK: "ok", WARN: "warn", CRIT: "CRIT", ERROR: "ERR"}
+JSON_LEVEL = {SKIP: "skip", OK: "ok", WARN: "warn", CRIT: "crit", ERROR: "error"}
 MB = 1024 ** 2
 
 
@@ -473,6 +478,12 @@ def main():
                     help="also list large packages not used since install (slower)")
     ap.add_argument("--notify", action="store_true",
                     help="send a desktop notification when a check warns or fails")
+    out = ap.add_mutually_exclusive_group()
+    out.add_argument("--json", action="store_true",
+                     help="print one JSON object instead of text (exit status unchanged)")
+    out.add_argument("--agent", action="store_true",
+                     help="send the full report (all checks and --packages) to claude -p "
+                          "and print what it proposes to remove; it can read, not change")
     ap.add_argument("--warn", type=percent, default=85, metavar="PCT",
                     help="space check: warn at this %% used (default 85)")
     ap.add_argument("--crit", type=percent, default=95, metavar="PCT",
@@ -486,6 +497,8 @@ def main():
     if args.list:
         print_list()
         return
+    if args.agent and args.notify:
+        ap.error("--agent and --notify do not go together")
 
     selected = [fn for fn in CHECKS
                 if (not args.only or check_name(fn) in args.only)
@@ -493,6 +506,8 @@ def main():
     if not selected:
         ap.error("--skip leaves no check to run")
     try:
+        if args.agent:
+            raise SystemExit(agent(selected, args))
         worst = report(selected, args)
     except Exception:
         # A bug outside any check: say so, and fail the timer run (exit 1
@@ -504,25 +519,92 @@ def main():
     raise SystemExit(worst)
 
 
+def agent(selected, args):
+    """--agent: the full text report goes to claude -p; returns its exit status."""
+    args.packages, args.quiet = True, False
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        report(selected, args)
+    print(f"sent {buf.getvalue().count(chr(10))} lines to claude (read-only tools)\n", flush=True)
+    return doctorlib.ask_agent(AGENT_PROMPT.format(machine=doctorlib.machine_context()),
+                               buf.getvalue(), AGENT_TOOLS)
+
+
 def report(selected, args):
     """Run the checks, print them, notify; return the worst level."""
     results = [row for fn in selected for row in run_check(fn, args)]
+    packages = None
+    if args.packages:
+        try:
+            packages = unused_packages()
+        except Missing as e:
+            packages = str(e)
+    if args.json:
+        print_json(results, packages, args.quiet)
+    else:
+        print_text(results, packages, args.quiet)
+    worst = max([OK, *(r[0] for r in results)])
+    if args.notify and worst > OK:
+        bad = [r for r in results if r[0] > OK]
+        doctorlib.notify("storage-doctor", "Disk space",
+                         "\n".join(f"{r[1]}: {r[2]}" for r in bad), worst >= CRIT)
+    return worst
+
+
+def print_text(results, packages, quiet):
     for level, name, msg, fix in results:
-        if args.quiet and level <= OK:
+        if quiet and level <= OK:
             continue
         print(f"{LABEL[level]:<4}  {name:<9} {msg}")
         if fix:
             print(f"{'':16}fix: {fix}")
-    if args.packages:
-        try:
-            print_unused(*unused_packages())
-        except Missing as e:
-            print(f"\n{LABEL[SKIP]:<4}  packages  {e}")
-    worst = max([OK, *(r[0] for r in results)])
-    if args.notify and worst > OK:
-        bad = [r for r in results if r[0] > OK]
-        doctorlib.notify("storage-doctor", "Disk space", "\n".join(f"{r[1]}: {r[2]}" for r in bad), worst >= CRIT)
-    return worst
+    if isinstance(packages, str):
+        print(f"\n{LABEL[SKIP]:<4}  packages  {packages}")
+    elif packages:
+        print_unused(*packages)
+
+
+def print_json(results, packages, quiet):
+    """One JSON object on stdout and nothing else (errors go to stderr)."""
+    out = {
+        "worst": JSON_LEVEL[max([OK, *(r[0] for r in results)])],
+        "checks": [{"check": name, "level": JSON_LEVEL[level], "message": msg, "fix": fix}
+                   for level, name, msg, fix in results if not (quiet and level <= OK)],
+    }
+    if isinstance(packages, str):
+        out["packages"] = {"skipped": packages}
+    elif packages:
+        rows, recent = packages
+        out["packages"] = {
+            "unused": [{"package": name, "bytes": size, "manual": manual,
+                        "installed": time.strftime("%F", time.localtime(installed))}
+                       for size, name, manual, installed in rows],
+            "recent_skipped": recent,
+        }
+    json.dump(out, sys.stdout, indent=2)
+    print()
+
+
+AGENT_PROMPT = """\
+The text after this line is the output of storage-doctor on this laptop: disk
+checks with the fix for each, and a list of large packages not used since they
+were installed.
+
+Machine: {machine}
+
+The root partition is small (28G) and holds /usr, /var, /boot and /tmp; /home
+is a separate large partition.  Say what to remove or clean to free space, most
+space first, and give the exact commands.  For each package in the unused list,
+say whether it looks safe to remove: a library is kept by whatever depends on
+it, so name that package instead.  Never suggest deleting /tmp/tmp* without
+checking the owner, and never suggest pruning docker volumes.
+
+You can read files but not run commands.  Do not change anything: the user
+runs the commands.  Say which claims you checked and which are guesses.
+"""
+
+# --agent gets only tools that read: it proposes, the user runs the commands.
+AGENT_TOOLS = ["--tools", "Read,Glob,Grep"]
 
 
 if __name__ == "__main__":

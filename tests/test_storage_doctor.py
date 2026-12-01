@@ -6,6 +6,7 @@ prints the file FAKE_DIR/<key>.out, so each test describes a machine as
 command output.  dpkg itself stays real, for --compare-versions.
 """
 
+import json
 import os
 import shutil
 import subprocess
@@ -43,6 +44,9 @@ elif name == "du":
 path = os.path.join(d, key + ".out")
 if os.path.exists(path):
     sys.stdout.buffer.write(open(path, "rb").read())
+if name == "claude":
+    open(os.path.join(d, "claude.stdin"), "w").write(sys.stdin.read())
+    sys.exit(7)
 """
 
 HEALTHY = {
@@ -65,7 +69,7 @@ def machine(tmp_path):
     fakes = tmp_path / "bin"
     fakes.mkdir()
     for name in ("df", "dpkg-query", "apt-get", "apt-cache", "journalctl", "du",
-                 "uname", "notify-send", "apt-mark", "docker"):
+                 "uname", "notify-send", "apt-mark", "docker", "claude"):
         f = fakes / name
         f.write_text(FAKE)
         f.chmod(0o755)
@@ -393,3 +397,38 @@ def test_caches_without_du_sizes_is_an_error(machine, tmp_path):
     caches(tmp_path, uv=1)
     p, _ = machine(**{"du-caches": ""})
     assert "ERR   caches    du printed no size for some caches" in p.stdout
+
+
+def test_json_is_the_only_output(machine):
+    p, _ = machine("--json", "--packages", **{"dpkg-query": "iU  zstd\n"})
+    data = json.loads(p.stdout)  # fails if anything else is on stdout
+    assert p.returncode == 2
+    assert data["worst"] == "crit"
+    dpkg = [c for c in data["checks"] if c["check"] == "dpkg"]
+    assert dpkg == [{"check": "dpkg", "level": "crit", "message": "1 packages not configured: zstd",
+                     "fix": "sudo dpkg --configure -a && sudo apt-get -f install"}]
+    assert data["packages"] == {"unused": [], "recent_skipped": 0}
+
+
+def test_json_quiet_and_skipped_packages(machine):
+    p, _ = machine("--json", "-q", "--packages", missing=("apt-mark",))
+    data = json.loads(p.stdout)
+    assert data["checks"] == [] and data["worst"] == "ok"
+    assert data["packages"] == {"skipped": "apt-mark not found"}
+
+
+def test_agent_gets_the_full_report_and_read_only_tools(machine, tmp_path):
+    p, calls = machine("--agent", "-q")
+    assert p.returncode == 7  # claude's exit status
+    call = calls[calls.index("claude -p "):]  # the prompt spans lines
+    assert call.startswith("claude -p The text after this line is the output of storage-doctor")
+    assert call.endswith("which are guesses.\n --tools Read,Glob,Grep\n")
+    sent = (tmp_path / "claude.stdin").read_text()
+    assert "ok    dpkg      all packages configured" in sent  # -q is ignored
+    assert "Large packages not used since install" in sent    # --packages is implied
+
+
+@pytest.mark.parametrize("args", [["--agent", "--json"], ["--agent", "--notify"]])
+def test_agent_does_not_combine(machine, args):
+    p, _ = machine(*args)
+    assert p.returncode == 64
