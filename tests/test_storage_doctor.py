@@ -7,6 +7,7 @@ command output.  dpkg itself stays real, for --compare-versions.
 """
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -15,6 +16,12 @@ import pytest
 BIN = Path(__file__).resolve().parents[1] / "local/.local/bin"
 SCRIPT = BIN / "storage-doctor"
 G = 1024 ** 3
+
+
+def df(*rows):
+    """Fake df output; each row is (mount point, size, avail, inode %)."""
+    return "1B-blocks Avail IUse% Mounted on\n" + "".join(
+        f"{size} {avail} {ipct}% {target}\n" for target, size, avail, ipct in rows)
 
 FAKE = r"""#!/usr/bin/env python3
 import os, sys
@@ -36,8 +43,7 @@ if os.path.exists(path):
 """
 
 HEALTHY = {
-    "df": "Mounted on 1B-blocks Avail IUse%\n"
-          f"/ {28 * G} {10 * G} 30%\n/home {425 * G} {150 * G} 13%\n",
+    "df": df(("/", 28 * G, 10 * G, 30), ("/home", 425 * G, 150 * G, 13)),
     "dpkg-query": "ii  bash\nii  coreutils\nrc  oldpkg\n",
     "kernels": "ii  linux-image-6.12.115+deb13.1-amd64 6.12.115-2\n"
                "ii  linux-image-6.12.118+deb13-amd64 6.12.118-1\n",
@@ -59,11 +65,17 @@ def machine(tmp_path):
         f.write_text(FAKE)
         f.chmod(0o755)
 
-    def run(*args, **outputs):
+    # Only the fakes, python3 and dpkg (for --compare-versions) are on PATH,
+    # so a test can make a tool missing by deleting its fake.
+    for name in ("python3", "dpkg"):
+        (fakes / name).symlink_to(shutil.which(name))
+
+    def run(*args, missing=(), **outputs):
         for key, text in {**HEALTHY, **outputs}.items():
             (tmp_path / f"{key}.out").write_text(text)
-        env = dict(os.environ, FAKE_DIR=str(tmp_path),
-                   PATH=f"{fakes}:{os.environ['PATH']}")
+        for name in missing:
+            (fakes / name).unlink(missing_ok=True)
+        env = dict(os.environ, FAKE_DIR=str(tmp_path), PATH=str(fakes))
         p = subprocess.run([str(SCRIPT), *args], capture_output=True, text=True, env=env)
         calls = (tmp_path / "calls").read_text() if (tmp_path / "calls").exists() else ""
         return p, calls
@@ -84,24 +96,21 @@ def test_healthy_machine_is_all_ok(machine):
 
 
 def test_full_root_is_critical(machine):
-    p, _ = machine(df="Mounted on 1B-blocks Avail IUse%\n"
-                      f"/ {28 * G} {1 * G} 30%\n/home {425 * G} {150 * G} 13%\n")
+    p, _ = machine(df=df(("/", 28 * G, 1 * G, 30), ("/home", 425 * G, 150 * G, 13)))
     assert p.returncode == 2
     assert "CRIT  space     / 96% used" in p.stdout
     assert "fix: storage-doctor --packages" in p.stdout
 
 
 def test_same_filesystem_reported_once(machine):
-    p, _ = machine(df="Mounted on 1B-blocks Avail IUse%\n"
-                      f"/ {28 * G} {10 * G} 30%\n/ {28 * G} {10 * G} 30%\n")
+    p, _ = machine(df=df(("/", 28 * G, 10 * G, 30), ("/", 28 * G, 10 * G, 30)))
     assert len([l for l in p.stdout.splitlines() if "space" in l]) == 1
 
 
 def test_upgrade_bigger_than_free_space_is_critical(machine):
     # The 2026-11-29 failure: an upgrade with too little room on / to unpack.
     p, _ = machine(
-        df="Mounted on 1B-blocks Avail IUse%\n"
-           f"/ {28 * G} {300 * 1024 ** 2} 27%\n/home {425 * G} {150 * G} 13%\n",
+        df=df(("/", 28 * G, 300 * 1024 ** 2, 27), ("/home", 425 * G, 150 * G, 13)),
         **{"apt-get-s": "Inst openjdk-21-jre-headless [21.0.13] (21.0.13.1 Debian:13)\n",
            "apt-get-uris": "Need to get 150 MB of archives.\n"
                            "After this operation, 5,608 kB of additional disk space will be used.\n",
@@ -176,3 +185,60 @@ def test_doctor_unknown_name():
     p = doctor("nope")
     assert p.returncode == 64
     assert "no doctor named 'nope'" in p.stderr
+
+
+def test_missing_tool_is_skipped_not_ok(machine):
+    p, _ = machine(missing=("dpkg-query", "apt-get"))
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "skip  dpkg      dpkg-query not found" in p.stdout
+    assert "skip  upgrade   apt-get not found" in p.stdout
+    assert "all packages configured" not in p.stdout
+
+
+def test_mount_point_with_spaces(machine):
+    p, _ = machine(df=df(("/", 28 * G, 10 * G, 30), ("/mnt/my disk", 100 * G, 90 * G, 1)))
+    assert "ok    space     /mnt/my disk 10% used" in p.stdout, p.stdout + p.stderr
+
+
+def test_unreadable_output_is_an_error_and_other_checks_still_run(machine):
+    p, _ = machine(df="1B-blocks Avail IUse% Mounted on\ngarbage\n")
+    assert p.returncode == 3
+    assert "ERR   space     cannot parse df line: 'garbage'" in p.stdout
+    assert "ok    dpkg      all packages configured" in p.stdout
+
+
+@pytest.mark.parametrize("key, check", [
+    ("dpkg-query", "dpkg"), ("journalctl", "journal"), ("du-apt", "apt-cache"),
+    ("du-tmp", "tmp"), ("df", "space")])
+def test_empty_output_is_an_error_not_ok(machine, key, check):
+    p, _ = machine(**{key: ""})
+    assert p.returncode == 3, p.stdout
+    assert f"ERR   {check:<9} " in p.stdout
+
+
+def test_upgrade_without_sizes_is_an_error(machine):
+    p, _ = machine(**{"apt-get-s": "Inst librewolf [160.0-1] (161.0-1 librewolf)\n",
+                      "apt-get-uris": "", "apt-cache": "Installed-Size: 480000\n"})
+    assert p.returncode == 3
+    assert "ERR   upgrade   apt-get printed no download size" in p.stdout
+
+
+def test_error_sends_a_critical_notification(machine):
+    _, calls = machine("--notify", **{"dpkg-query": ""})
+    assert ("notify-send -u critical -a storage-doctor Disk space "
+            "dpkg: dpkg-query listed no packages") in calls
+
+
+def test_crash_outside_the_checks_exits_3_and_notifies(machine):
+    p, calls = machine("--packages", "--notify", missing=("apt-mark",))
+    assert p.returncode == 3
+    assert "Traceback" in p.stderr
+    assert "notify-send -u critical -a storage-doctor storage-doctor crashed" in calls
+
+
+@pytest.mark.parametrize("args", [["--warn", "90", "--crit", "80"], ["--warn", "0"],
+                                  ["--crit", "101"], ["--no-such-flag"]])
+def test_bad_command_line_exits_64(machine, args):
+    p, _ = machine(*args)
+    assert p.returncode == 64, p.stderr
+    assert "error:" in p.stderr

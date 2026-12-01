@@ -19,27 +19,53 @@ and prints one line per check with the command that fixes it:
     storage-doctor --packages   also list large packages not used since install
     storage-doctor --notify     desktop notification when a check warns (for the timer)
 
-Exit status: 0 all ok, 1 a warning, 2 critical.  Needs no root.
+A check whose tool is not installed is skipped.  A check whose tool gives
+output it cannot read reports ERR: it never guesses ok.
+
+Exit status: 0 all ok, 1 a warning, 2 critical, 3 a check could not run,
+64 bad command line.  Needs no root.
 """
 
 import argparse
+import contextlib
 import os
 import re
 import subprocess
+import sys
 import time
+import traceback
 
-OK, WARN, CRIT = 0, 1, 2
-LABEL = {OK: "ok", WARN: "warn", CRIT: "CRIT"}
+# Result levels.  The exit status is the worst level; skip counts as ok.
+SKIP, OK, WARN, CRIT, ERROR = -1, 0, 1, 2, 3
+LABEL = {SKIP: "skip", OK: "ok", WARN: "warn", CRIT: "CRIT", ERROR: "ERR"}
+EX_USAGE = 64  # bad command line; 2 is taken by "critical"
+TIMEOUT = 60
 MB = 1024 ** 2
 
 
+class Missing(Exception):
+    """A tool the check needs is not installed: the check is skipped."""
+
+
+class Broken(Exception):
+    """A tool ran but its output cannot be trusted: the check is an error."""
+
+
 def run(cmd):
-    """Return stdout, or an empty string if the command failed."""
+    """Return the stdout of cmd.
+
+    The exit status is ignored on purpose: du exits 1 whenever one directory
+    is unreadable, which is normal.  Callers must treat output they cannot
+    parse as Broken, never as "nothing found".
+    """
     env = dict(os.environ, LC_ALL="C")
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env)
+        p = subprocess.run(cmd, capture_output=True, text=True, errors="surrogateescape",
+                           check=False, env=env, timeout=TIMEOUT)
     except FileNotFoundError:
-        return ""
+        raise Missing(f"{cmd[0]} not found") from None
+    except subprocess.TimeoutExpired:
+        raise Broken(f"{cmd[0]} timed out after {TIMEOUT}s") from None
     return p.stdout
 
 
@@ -57,104 +83,148 @@ def apt_size(text):
     return float(num) * {"B": 1, "kB": 1e3, "MB": 1e6, "GB": 1e9}[unit]
 
 
-def check_space(paths, warn_pct, crit_pct):
-    out = run(["df", "-B1", "--output=target,size,avail,ipcent", *paths])
-    seen, res = set(), []
+def df_rows(paths):
+    """(target, size, avail, inode %) per filesystem, each listed once."""
+    # The target goes last so a mount point with spaces stays in one field.
+    out = run(["df", "-B1", "--output=size,avail,ipcent,target", *paths])
+    rows, seen = [], set()
     for line in out.splitlines()[1:]:
-        target, size, avail, ipct = line.split()
-        if target in seen:
-            continue
-        seen.add(target)
-        size, avail = int(size), int(avail)
+        try:
+            size, avail, ipct, target = line.split(None, 3)
+            row = (target, int(size), int(avail), 0 if ipct == "-" else int(ipct.rstrip("%")))
+        except ValueError:
+            raise Broken(f"cannot parse df line: {line!r}") from None
+        if target not in seen:
+            seen.add(target)
+            rows.append(row)
+    if not rows:
+        raise Broken("df printed no filesystems")
+    return rows
+
+
+def check_space(args):
+    """Used space and inodes on / and /home.
+
+    Warns at --warn percent (default 85) and is critical at --crit (default
+    95), whichever of space or inodes is higher.  / is small and holds /usr,
+    /var, /boot and /tmp, so it is the one that fills.
+    """
+    res = []
+    for target, size, avail, ipct in df_rows(["/", "/home"]):
         pct = round(100 * (size - avail) / size) if size else 0
-        ipct = int(ipct.rstrip("%")) if ipct != "-" else 0
         worst = max(pct, ipct)
-        level = CRIT if worst >= crit_pct else WARN if worst >= warn_pct else OK
+        level = CRIT if worst >= args.crit else WARN if worst >= args.warn else OK
         fix = "storage-doctor --packages, then sudo apt-get --auto-remove purge <pkg>" \
             if target == "/" else f"du -xh --max-depth=2 {target} | sort -h | tail"
-        res.append((level, "space", f"{target} {pct}% used, {human(avail)} free, inodes {ipct}%",
+        res.append((level, f"{target} {pct}% used, {human(avail)} free, inodes {ipct}%",
                     fix if level else None))
     return res
 
 
-def root_free():
-    for line in run(["df", "-B1", "--output=target,size,avail,ipcent", "/"]).splitlines()[1:]:
-        target, _, avail, _ = line.split()
-        if target == "/":
-            return int(avail)
-    return 0
+def check_upgrade(args):
+    """Free space on / against what the pending apt upgrade needs.
 
-
-def check_upgrade():
-    # --with-new-pkgs matches "apt upgrade", which also installs new kernels.
+    Needs = download still to fetch + growth after install + installed size of
+    the biggest package (dpkg unpacks it next to the old files for a moment).
+    Simulates "apt upgrade", which also installs new kernels.  Critical when
+    the upgrade would not fit: that is how an upgrade stops halfway.
+    """
     sim = run(["apt-get", "-s", "--with-new-pkgs", "upgrade"])
     pkgs = re.findall(r"^Inst (\S+)", sim, re.M)
     if not pkgs and not re.search(r"\d+ upgraded, \d+ newly installed", sim):
-        return [(WARN, "upgrade", "apt cannot simulate the upgrade (broken dependencies?)",
+        return [(WARN, "apt cannot simulate the upgrade (broken dependencies?)",
                  "sudo apt-get -f install")]
     if not pkgs:
-        return [(OK, "upgrade", "nothing to upgrade", None)]
+        return [(OK, "nothing to upgrade", None)]
     summary = run(["apt-get", "--print-uris", "--with-new-pkgs", "upgrade"])
-    get = re.search(r"Need to get ([\d.,]+ k?[MG]?B)(?:/[\d.,]+ k?[MG]?B)? of archives", summary)
-    after = re.search(r"After this operation, ([\d.,]+ k?[MG]?B) (?:of additional )?disk space "
+    size = r"[\d.,]+ k?[MG]?B"
+    get = re.search(rf"Need to get ({size})(?:/{size})? of archives", summary)
+    after = re.search(rf"After this operation, ({size}) (?:of additional )?disk space "
                       r"will be (used|freed)", summary)
-    download = apt_size(get.group(1)) if get else 0
+    if not get:
+        raise Broken("apt-get printed no download size")
+    download = apt_size(get.group(1))
     growth = apt_size(after.group(1)) if after and after.group(2) == "used" else 0
-    # dpkg unpacks each package next to the old files before it removes them,
-    # so the biggest package needs its full installed size free for a moment.
     show = run(["apt-cache", "show", "--no-all-versions", *pkgs])
-    biggest = max((int(k) * 1024 for k in re.findall(r"^Installed-Size: (\d+)", show, re.M)),
-                  default=0)
+    sizes = [int(k) * 1024 for k in re.findall(r"^Installed-Size: (\d+)", show, re.M)]
+    if not sizes:
+        raise Broken("apt-cache printed no Installed-Size")
+    biggest = max(sizes)
     need = download + growth + biggest
-    free = root_free()
+    free = next(avail for target, _, avail, _ in df_rows(["/"]) if target == "/")
     msg = (f"{len(pkgs)} pending, needs about {human(need)} on / "
            f"(download {human(download)}, growth {human(growth)}, unpack {human(biggest)}), "
            f"{human(free)} free")
     if need > free:
-        return [(CRIT, "upgrade", msg, "free space on / before you run apt upgrade")]
+        return [(CRIT, msg, "free space on / before you run apt upgrade")]
     if need > free / 2:
-        return [(WARN, "upgrade", msg, "sudo apt-get clean, or free space before the upgrade")]
-    return [(OK, "upgrade", msg, None)]
+        return [(WARN, msg, "sudo apt-get clean, or free space before the upgrade")]
+    return [(OK, msg, None)]
 
 
-def check_dpkg():
+def check_dpkg(args):
+    """Packages left unpacked or half configured.
+
+    Any package not in state ii (installed) or rc (removed, config left) is
+    critical: an interrupted upgrade leaves them, and apt refuses most work
+    until they are configured.
+    """
     out = run(["dpkg-query", "-W", "-f=${db:Status-Abbrev} ${Package}\n"])
-    bad = [l.split()[1] for l in out.splitlines()
-           if l.split() and not l.startswith(("ii", "rc"))]
+    rows = [l.split() for l in out.splitlines() if len(l.split()) == 2]
+    if not rows:
+        raise Broken("dpkg-query listed no packages")
+    bad = [p for s, p in rows if s not in ("ii", "rc")]
     if not bad:
-        return [(OK, "dpkg", "all packages configured", None)]
+        return [(OK, "all packages configured", None)]
     shown = " ".join(bad[:5]) + (" ..." if len(bad) > 5 else "")
-    return [(CRIT, "dpkg", f"{len(bad)} packages not configured: {shown}",
+    return [(CRIT, f"{len(bad)} packages not configured: {shown}",
              "sudo dpkg --configure -a && sudo apt-get -f install")]
 
 
 def du_bytes(path):
     out = run(["du", "-sxb", path]).split()
-    return int(out[0]) if out else 0
+    if not out or not out[0].isdecimal():
+        raise Broken(f"du printed no size for {path}")
+    return int(out[0])
 
 
-def check_apt_cache(limit):
+def check_apt_cache(args):
+    """Downloaded .deb files in /var/cache/apt/archives.
+
+    Warns over 500M.  apt keeps every package it downloads until apt-get
+    clean, and they sit on /.
+    """
     n = du_bytes("/var/cache/apt/archives")
-    level = WARN if n > limit else OK
-    return [(level, "apt-cache", f"{human(n)} of downloaded packages",
+    level = WARN if n > 500 * MB else OK
+    return [(level, f"{human(n)} of downloaded packages",
              "sudo apt-get clean" if level else None)]
 
 
-def check_journal(limit):
+def check_journal(args):
+    """Size of the systemd journal in /var/log/journal.
+
+    Warns over 500M.  Needs read access to the journal (group
+    systemd-journal); without it the size cannot be read and the check is an
+    error.
+    """
     m = re.search(r"take up ([\d.]+)([BKMGT])", run(["journalctl", "--disk-usage"]))
     if not m:
-        return [(OK, "journal", "size unknown (no read access)", None)]
+        raise Broken("journalctl printed no size (not in group systemd-journal?)")
     n = float(m.group(1)) * 1024 ** "BKMGT".index(m.group(2))
-    level = WARN if n > limit else OK
-    return [(level, "journal", f"{human(n)}",
-             "sudo journalctl --vacuum-size=100M" if level else None)]
+    level = WARN if n > 500 * MB else OK
+    return [(level, f"{human(n)}", "sudo journalctl --vacuum-size=100M" if level else None)]
 
 
 def newer(a, b):
     return subprocess.run(["dpkg", "--compare-versions", a, "gt", b]).returncode == 0
 
 
-def check_kernels():
+def check_kernels(args):
+    """Kernels other than the running and the newest one, and config left by removed kernels.
+
+    Each kernel with its initramfs takes about 150M on / (/boot is not a
+    separate partition here).  Remove extra ones after booting the newest.
+    """
     out = run(["dpkg-query", "-W", "-f=${db:Status-Abbrev} ${Package} ${Version}\n",
                "linux-image-[0-9]*"])
     # Purged kernels stay in the dpkg database with no version: skip them.
@@ -162,36 +232,71 @@ def check_kernels():
     installed = [(p, v) for s, p, v in rows if s.startswith("ii")]
     leftover = [p for s, p, v in rows if s.startswith("rc")]
     if not installed:
-        return [(OK, "kernels", "none found", None)]
+        return [(OK, "no Debian kernel packages", None)]
     running = "linux-image-" + run(["uname", "-r"]).strip()
     newest = installed[0]
     for pv in installed[1:]:
         if newer(pv[1], newest[1]):
             newest = pv
     extra = [p for p, v in installed if p not in (running, newest[0])]
-    res = [(WARN if extra else OK, "kernels",
+    res = [(WARN if extra else OK,
             f"{len(installed)} installed, running {running.removeprefix('linux-image-')}"
             + (f", extra: {' '.join(extra)}" if extra else ""),
             "sudo apt-get autoremove --purge (after a reboot into the newest)" if extra else None)]
     if leftover:
-        res.append((WARN, "kernels", f"config left from {len(leftover)} removed kernels",
+        res.append((WARN, f"config left from {len(leftover)} removed kernels",
                     "sudo apt-get purge " + " ".join(leftover)))
     return res
 
 
-def check_tmp(limit):
-    out = run(["du", "-xb", "--max-depth=1", "/tmp"])
-    big = []
-    for line in out.splitlines():
-        n, path = line.split("\t", 1)
-        if path != "/tmp" and int(n) > limit:
+def check_tmp(args):
+    """Entries in /tmp over 200M.
+
+    /tmp is on /, unlike ~/tmp (TMPDIR).  Large entries are often left by test
+    runs.  Some belong to running jobs, so the check never says to delete.
+    """
+    limit = 200 * MB
+    big, total = [], None
+    for line in run(["du", "-xb", "--max-depth=1", "/tmp"]).splitlines():
+        n, _, path = line.partition("\t")
+        if not n.isdecimal():
+            continue
+        if path == "/tmp":
+            total = int(n)
+        elif int(n) > limit:
             big.append((int(n), path))
+    if total is None:
+        raise Broken("du printed no total for /tmp")
     if not big:
-        return [(OK, "tmp", f"no entry in /tmp over {human(limit)}", None)]
+        return [(OK, f"no entry in /tmp over {human(limit)}", None)]
     big.sort(reverse=True)
     shown = ", ".join(f"{p} {human(n)}" for n, p in big[:3])
-    return [(WARN, "tmp", f"{len(big)} large: {shown}",
+    return [(WARN, f"{len(big)} large: {shown}",
              "check the owner before you delete; some belong to running jobs")]
+
+
+CHECKS = [check_space, check_upgrade, check_dpkg, check_apt_cache, check_journal,
+          check_kernels, check_tmp]
+
+
+def check_name(fn):
+    return fn.__name__.removeprefix("check_").replace("_", "-")
+
+
+def run_check(fn, args):
+    """Rows of (level, name, message, fix) for one check.  Never raises."""
+    name = check_name(fn)
+    try:
+        rows = fn(args)
+    except Missing as e:
+        return [(SKIP, name, str(e), None)]
+    except Broken as e:
+        return [(ERROR, name, str(e), None)]
+    except Exception as e:  # a bug in this script: report it, keep the other checks
+        return [(ERROR, name, f"{type(e).__name__}: {e}", None)]
+    if not rows:
+        return [(ERROR, name, "check returned nothing", None)]
+    return [(level, name, msg, fix) for level, msg, fix in rows]
 
 
 def unused_packages(min_mb=40, grace_days=2, min_age_days=30):
@@ -222,7 +327,7 @@ def unused_packages(min_mb=40, grace_days=2, min_age_days=30):
             recent += 1
             continue
         last = 0
-        for f in open(lst).read().split("\n"):
+        for f in open(lst, errors="surrogateescape").read().split("\n"):
             if not f or skip.search(f) or os.path.islink(f) or not os.path.isfile(f):
                 continue
             try:
@@ -241,39 +346,58 @@ def unused_packages(min_mb=40, grace_days=2, min_age_days=30):
           "  apt-cache rdepends --installed <lib>.  Simulate first: apt-get -s --auto-remove purge <pkg>")
 
 
-def notify(results):
-    bad = [r for r in results if r[0]]
-    if not bad:
-        return
-    worst = max(r[0] for r in bad)
-    body = "\n".join(f"{r[1]}: {r[2]}" for r in bad)
-    run(["notify-send", "-u", "critical" if worst == CRIT else "normal",
-         "-a", "storage-doctor", "Disk space", body])
+def notify(summary, body, urgent):
+    """Desktop notification.  Never fails the run: no display is not an error."""
+    with contextlib.suppress(Missing, Broken):
+        run(["notify-send", "-u", "critical" if urgent else "normal",
+             "-a", "storage-doctor", summary, body])
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(EX_USAGE, f"{self.prog}: error: {message}\n")
+
+
+def percent(text):
+    n = int(text)
+    if not 1 <= n <= 100:
+        raise argparse.ArgumentTypeError(f"{n} is not between 1 and 100")
+    return n
 
 
 def main():
-    ap = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--packages", action="store_true",
                     help="also list large packages not used since install (slower)")
     ap.add_argument("--notify", action="store_true",
-                    help="send a desktop notification when a check warns")
-    ap.add_argument("--warn", type=int, default=85, help="warn at this %% used (default 85)")
-    ap.add_argument("--crit", type=int, default=95, help="critical at this %% used (default 95)")
+                    help="send a desktop notification when a check warns or fails")
+    ap.add_argument("--warn", type=percent, default=85, help="warn at this %% used (default 85)")
+    ap.add_argument("--crit", type=percent, default=95, help="critical at this %% used (default 95)")
     args = ap.parse_args()
+    if args.warn >= args.crit:
+        ap.error(f"--warn ({args.warn}) must be lower than --crit ({args.crit})")
 
-    results = (check_space(["/", "/home"], args.warn, args.crit) + check_upgrade()
-               + check_dpkg() + check_apt_cache(500 * MB) + check_journal(500 * MB)
-               + check_kernels() + check_tmp(200 * MB))
-    for level, name, msg, fix in results:
-        print(f"{LABEL[level]:<4}  {name:<9} {msg}")
-        if fix:
-            print(f"{'':16}fix: {fix}")
-    if args.packages:
-        unused_packages()
-    if args.notify:
-        notify(results)
-    raise SystemExit(max(r[0] for r in results))
+    try:
+        results = [row for fn in CHECKS for row in run_check(fn, args)]
+        for level, name, msg, fix in results:
+            print(f"{LABEL[level]:<4}  {name:<9} {msg}")
+            if fix:
+                print(f"{'':16}fix: {fix}")
+        if args.packages:
+            unused_packages()
+    except Exception:
+        # Outside any check (output, --packages): say so and fail the timer run.
+        traceback.print_exc()
+        if args.notify:
+            notify("storage-doctor crashed", "journalctl --user -u storage-doctor", True)
+        raise SystemExit(ERROR) from None
+
+    worst = max(OK, *(r[0] for r in results))
+    if args.notify and worst > OK:
+        bad = [r for r in results if r[0] > OK]
+        notify("Disk space", "\n".join(f"{r[1]}: {r[2]}" for r in bad), worst >= CRIT)
+    raise SystemExit(worst)
 
 
 if __name__ == "__main__":
