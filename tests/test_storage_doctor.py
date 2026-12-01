@@ -54,6 +54,8 @@ HEALTHY = {
     "journalctl": "Archived and active journals take up 42.6M in the file system.\n",
     "du-apt": "1000\t/var/cache/apt/archives\n",
     "du-tmp": "5000\t/tmp/a\n9000\t/tmp\n",
+    "docker": '{"Reclaimable":"12.5MB (10%)","Type":"Images"}\n'
+              '{"Reclaimable":"0B","Type":"Local Volumes"}\n',
 }
 
 
@@ -62,7 +64,7 @@ def machine(tmp_path):
     fakes = tmp_path / "bin"
     fakes.mkdir()
     for name in ("df", "dpkg-query", "apt-get", "apt-cache", "journalctl", "du",
-                 "uname", "notify-send", "apt-mark"):
+                 "uname", "notify-send", "apt-mark", "docker"):
         f = fakes / name
         f.write_text(FAKE)
         f.chmod(0o755)
@@ -268,7 +270,8 @@ def test_badly_encoded_path_is_printed_escaped(machine):
     assert "/tmp/caf\\udce9 1.0G" in p.stdout
 
 
-CHECK_NAMES = ["space", "upgrade", "dpkg", "apt-cache", "journal", "kernels", "tmp"]
+CHECK_NAMES = ["space", "upgrade", "dpkg", "apt-cache", "journal", "kernels", "tmp",
+               "docker"]
 
 
 def test_help_and_list_document_every_check(machine):
@@ -319,3 +322,33 @@ def test_bad_command_line_exits_64(machine, args):
     p, _ = machine(*args)
     assert p.returncode == 64, p.stderr
     assert "error:" in p.stderr
+
+
+def test_docker_warns_over_1g_reclaimable(machine):
+    p, _ = machine(docker='{"Reclaimable":"1.5GB (100%)","Type":"Images"}\n'
+                          '{"Reclaimable":"426B","Type":"Build Cache"}\n'
+                          '{"Reclaimable":"9GB (100%)","Type":"Local Volumes"}\n')
+    assert "warn  docker    9.8G reclaimable (local volumes 8.4G, images 1.4G, build cache 426B)" \
+        in p.stdout
+    assert "docker image prune -a and docker builder prune" in p.stdout
+    assert "volume prune" not in p.stdout
+
+
+def test_docker_small_reclaimable_is_ok(machine):
+    p, _ = machine()
+    assert "ok    docker    11.9M reclaimable (images 11.9M)" in p.stdout
+
+
+@pytest.mark.parametrize("missing, output, why", [
+    (("docker",), "", "docker not found"),
+    ((), "", "docker daemon not reachable")])
+def test_docker_not_installed_or_not_running_is_skipped(machine, missing, output, why):
+    p, _ = machine(missing=missing, docker=output)
+    assert f"skip  docker    {why}" in p.stdout
+    assert p.returncode == 0
+
+
+def test_docker_unreadable_output_is_an_error(machine):
+    p, _ = machine(docker='{"Reclaimable":"lots","Type":"Images"}\n')
+    assert "ERR   docker    cannot read size 'lots'" in p.stdout
+    assert p.returncode == 3
