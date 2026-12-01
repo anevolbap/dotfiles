@@ -287,7 +287,12 @@ def run_check(fn, args):
     return [(level, name, msg, fix) for level, msg, fix in rows]
 
 
-def unused_packages(min_mb=40, grace_days=2, min_age_days=30):
+DPKG_INFO = "/var/lib/dpkg/info"
+MIN_AGE_DAYS = 30
+
+
+def unused_packages(info_dir=DPKG_INFO, min_mb=40, grace_days=2, min_age_days=MIN_AGE_DAYS,
+                    now=None):
     """Large packages whose files were not read since install.
 
     Uses atime (relatime updates it at most once a day).  Shared libraries
@@ -295,7 +300,11 @@ def unused_packages(min_mb=40, grace_days=2, min_age_days=30):
     read within grace_days of the install is treated as the install itself
     or a disk-wide scan right after it.  An upgrade resets the atimes, so
     packages installed or upgraded in the last min_age_days are not judged.
+
+    Returns (rows, recent): rows of (size, name, installed by hand, install
+    time), biggest first, and how many packages were too recent to judge.
     """
+    now = time.time() if now is None else now
     manual = set(run(["apt-mark", "showmanual"]).split())
     out = run(["dpkg-query", "-W", "-f=${Installed-Size}\t${Package}:${Architecture}\n"])
     skip = re.compile(r"\.so(\.|$)|/share/doc/|/man/|\.pyc$")
@@ -306,12 +315,12 @@ def unused_packages(min_mb=40, grace_days=2, min_age_days=30):
         if size < min_mb * MB:
             continue
         name = pkg.split(":")[0]
-        lst = next((f for f in (f"/var/lib/dpkg/info/{pkg}.list", f"/var/lib/dpkg/info/{name}.list")
+        lst = next((f for f in (f"{info_dir}/{pkg}.list", f"{info_dir}/{name}.list")
                     if os.path.exists(f)), None)
         if not lst:
             continue
         installed = os.path.getmtime(lst)
-        if time.time() - installed < min_age_days * 86400:
+        if now - installed < min_age_days * 86400:
             recent += 1
             continue
         last = 0
@@ -325,8 +334,12 @@ def unused_packages(min_mb=40, grace_days=2, min_age_days=30):
         if last - installed < grace_days * 86400:
             rows.append((size, name, name in manual, installed))
     rows.sort(reverse=True)
+    return rows, recent
+
+
+def print_unused(rows, recent):
     print(f"\nLarge packages not used since install (M = installed by hand), "
-          f"{recent} skipped as installed or upgraded in the last {min_age_days} days")
+          f"{recent} skipped as installed or upgraded in the last {MIN_AGE_DAYS} days")
     for size, name, is_manual, installed in rows:
         day = time.strftime("%F", time.localtime(installed))
         print(f"  {human(size):>7} {'M' if is_manual else ' '} {name}  (installed {day})")
@@ -423,7 +436,7 @@ def report(selected, args):
             print(f"{'':16}fix: {fix}")
     if args.packages:
         try:
-            unused_packages()
+            print_unused(*unused_packages())
         except Missing as e:
             print(f"\n{LABEL[SKIP]:<4}  packages  {e}")
     worst = max([OK, *(r[0] for r in results)])
