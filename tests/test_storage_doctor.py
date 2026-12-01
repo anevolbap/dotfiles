@@ -95,10 +95,6 @@ def machine(tmp_path):
     return run
 
 
-def line(out, check):
-    return [l for l in out.splitlines() if f" {check} " in l or l.split()[1:2] == [check]]
-
-
 def test_healthy_machine_is_all_ok(machine):
     p, calls = machine()
     assert p.returncode == 0, p.stderr
