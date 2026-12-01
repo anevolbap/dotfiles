@@ -44,6 +44,7 @@ import sys
 import textwrap
 import time
 import traceback
+from pathlib import Path
 
 try:
     import doctorlib
@@ -297,8 +298,52 @@ def check_docker(args):
              if level else None)]
 
 
+# (tool, cache directory under $HOME, command that shrinks it)
+CACHES = [
+    ("uv", ".cache/uv", "uv cache prune"),
+    ("pixi", ".cache/rattler", "pixi clean cache"),
+    ("micromamba", "micromamba/pkgs", "micromamba clean -a"),
+    ("pre-commit", ".cache/pre-commit", "pre-commit gc"),
+    ("pip", ".cache/pip", "pip cache purge"),
+]
+
+
+def check_caches(args):
+    """Package caches in $HOME: uv, pixi, micromamba, pre-commit, pip.
+
+    Warns when one cache is over 10G and /home is past --warn.  While /home
+    has room the sizes are listed as ok, so the daily timer does not nag
+    about space that is not short.  Takes up to half a minute on a cold
+    cache (du walks millions of files).
+    """
+    home = Path.home()
+    found = [(tool, home / rel, fix) for tool, rel, fix in CACHES if (home / rel).is_dir()]
+    if not found:
+        return [(OK, "no known caches", None)]
+    sizes = {}
+    for line in run(["du", "-sxb", *(str(d) for _, d, _ in found)]).splitlines():
+        n, _, path = line.partition("\t")
+        if n.isdecimal():
+            sizes[path] = int(n)
+    if not all(str(d) in sizes for _, d, _ in found):
+        raise Broken("du printed no size for some caches")
+    # The filesystem that holds $HOME: the longest mount point above it.
+    mounts = [r for r in df_rows([str(home)])
+              if r[0] == "/" or str(home).startswith(r[0].rstrip("/") + "/")]
+    if not mounts:
+        raise Broken(f"df gave no filesystem for {home}")
+    target, size, avail, _ = max(mounts, key=lambda r: len(r[0]))
+    pct = round(100 * (size - avail) / size) if size else 0
+    rows = sorted(((sizes[str(d)], tool, fix) for tool, d, fix in found), reverse=True)
+    big = [r for r in rows if r[0] > 10 * 1024 * MB]
+    level = WARN if big and pct >= args.warn else OK
+    shown = ", ".join(f"{tool} {human(n)}" for n, tool, _ in rows)
+    msg = f"{human(sum(n for n, _, _ in rows))} ({shown}); {target} {pct}% used"
+    return [(level, msg, "; ".join(fix for _, _, fix in big) if level else None)]
+
+
 CHECKS = [check_space, check_upgrade, check_dpkg, check_apt_cache, check_journal,
-          check_kernels, check_tmp, check_docker]
+          check_kernels, check_tmp, check_docker, check_caches]
 
 
 def check_name(fn):

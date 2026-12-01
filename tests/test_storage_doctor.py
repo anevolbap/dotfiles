@@ -38,7 +38,8 @@ elif name == "dpkg-query" and any("Installed-Size" in a for a in args):
 elif name == "apt-get":
     key = "apt-get-s" if "-s" in args else "apt-get-uris"
 elif name == "du":
-    key = "du-tmp" if "/tmp" in args else "du-apt"
+    key = ("du-tmp" if "/tmp" in args else
+           "du-apt" if "/var/cache/apt/archives" in args else "du-caches")
 path = os.path.join(d, key + ".out")
 if os.path.exists(path):
     sys.stdout.buffer.write(open(path, "rb").read())
@@ -74,12 +75,15 @@ def machine(tmp_path):
     for name in ("python3", "dpkg"):
         (fakes / name).symlink_to(shutil.which(name))
 
+    home = tmp_path / "home"  # caches are looked up under $HOME
+
     def run(*args, missing=(), **outputs):
         for key, text in {**HEALTHY, **outputs}.items():
             (tmp_path / f"{key}.out").write_bytes(text.encode(errors="surrogateescape"))
         for name in missing:
             (fakes / name).unlink(missing_ok=True)
-        env = dict(os.environ, FAKE_DIR=str(tmp_path), PATH=str(fakes))
+        home.mkdir(exist_ok=True)
+        env = dict(os.environ, FAKE_DIR=str(tmp_path), PATH=str(fakes), HOME=str(home))
         p = subprocess.run([str(SCRIPT), *args], capture_output=True, text=True, env=env)
         calls = (tmp_path / "calls").read_text() if (tmp_path / "calls").exists() else ""
         return p, calls
@@ -271,7 +275,7 @@ def test_badly_encoded_path_is_printed_escaped(machine):
 
 
 CHECK_NAMES = ["space", "upgrade", "dpkg", "apt-cache", "journal", "kernels", "tmp",
-               "docker"]
+               "docker", "caches"]
 
 
 def test_help_and_list_document_every_check(machine):
@@ -352,3 +356,40 @@ def test_docker_unreadable_output_is_an_error(machine):
     p, _ = machine(docker='{"Reclaimable":"lots","Type":"Images"}\n')
     assert "ERR   docker    cannot read size 'lots'" in p.stdout
     assert p.returncode == 3
+
+
+def caches(tmp_path, **sizes_g):
+    """Make cache dirs under the fake $HOME; returns the matching du output."""
+    paths = {"uv": ".cache/uv", "pixi": ".cache/rattler", "micromamba": "micromamba/pkgs"}
+    out = ""
+    for tool, size in sizes_g.items():
+        d = tmp_path / "home" / paths[tool]
+        d.mkdir(parents=True)
+        out += f"{int(size * G)}\t{d}\n"
+    return out
+
+
+def test_caches_ok_while_home_has_room(machine, tmp_path):
+    du = caches(tmp_path, uv=20, pixi=2)
+    p, _ = machine(**{"du-caches": du})
+    assert "ok    caches    22.0G (uv 20.0G, pixi 2.0G); /home 65% used" in p.stdout
+
+
+def test_caches_warn_when_home_is_full_and_one_is_big(machine, tmp_path):
+    du = caches(tmp_path, uv=20, micromamba=15, pixi=2)
+    p, _ = machine(df=df(("/", 28 * G, 10 * G, 30), ("/home", 425 * G, 40 * G, 13)),
+                   **{"du-caches": du})
+    assert "warn  caches    37.0G (uv 20.0G, micromamba 15.0G, pixi 2.0G); /home 91% used" in p.stdout
+    assert "fix: uv cache prune; micromamba clean -a" in p.stdout
+
+
+def test_no_caches_is_ok(machine, tmp_path):
+    p, calls = machine()
+    assert "ok    caches    no known caches" in p.stdout
+    assert str(tmp_path / "home") not in calls  # nothing to measure, no du
+
+
+def test_caches_without_du_sizes_is_an_error(machine, tmp_path):
+    caches(tmp_path, uv=1)
+    p, _ = machine(**{"du-caches": ""})
+    assert "ERR   caches    du printed no size for some caches" in p.stdout
