@@ -421,6 +421,9 @@ def main():
     ap.add_argument("--crit", type=percent, default=95, metavar="PCT",
                     help="space check: critical at this %% used (default 95)")
     args = ap.parse_args()
+    # Paths come back with surrogate escapes for bytes that are not UTF-8;
+    # print them escaped instead of failing on them.
+    sys.stdout.reconfigure(errors="backslashreplace")
     if args.warn >= args.crit:
         ap.error(f"--warn ({args.warn}) must be lower than --crit ({args.crit})")
     if args.list:
@@ -454,7 +457,10 @@ def report(selected, args):
         if fix:
             print(f"{'':16}fix: {fix}")
     if args.packages:
-        unused_packages()
+        try:
+            unused_packages()
+        except Missing as e:
+            print(f"\n{LABEL[SKIP]:<4}  packages  {e}")
     worst = max([OK, *(r[0] for r in results)])
     if args.notify and worst > OK:
         bad = [r for r in results if r[0] > OK]

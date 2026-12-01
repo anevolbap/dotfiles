@@ -33,13 +33,15 @@ with open(os.path.join(d, "calls"), "a") as f:
 key = name
 if name == "dpkg-query" and any(a.startswith("linux-image") for a in args):
     key = "kernels"
+elif name == "dpkg-query" and any("Installed-Size" in a for a in args):
+    key = "dpkg-sizes"
 elif name == "apt-get":
     key = "apt-get-s" if "-s" in args else "apt-get-uris"
 elif name == "du":
     key = "du-tmp" if "/tmp" in args else "du-apt"
 path = os.path.join(d, key + ".out")
 if os.path.exists(path):
-    sys.stdout.write(open(path).read())
+    sys.stdout.buffer.write(open(path, "rb").read())
 """
 
 HEALTHY = {
@@ -72,7 +74,7 @@ def machine(tmp_path):
 
     def run(*args, missing=(), **outputs):
         for key, text in {**HEALTHY, **outputs}.items():
-            (tmp_path / f"{key}.out").write_text(text)
+            (tmp_path / f"{key}.out").write_bytes(text.encode(errors="surrogateescape"))
         for name in missing:
             (fakes / name).unlink(missing_ok=True)
         env = dict(os.environ, FAKE_DIR=str(tmp_path), PATH=str(fakes))
@@ -230,10 +232,23 @@ def test_error_sends_a_critical_notification(machine):
 
 
 def test_crash_outside_the_checks_exits_3_and_notifies(machine):
-    p, calls = machine("--packages", "--notify", missing=("apt-mark",))
+    # --packages runs after the checks; a line it cannot split crashes it.
+    p, calls = machine("--packages", "--notify", **{"dpkg-sizes": "garbage\n"})
     assert p.returncode == 3
     assert "Traceback" in p.stderr
     assert "notify-send -u critical -a storage-doctor storage-doctor crashed" in calls
+
+
+def test_packages_without_apt_mark_is_skipped(machine):
+    p, _ = machine("--packages", missing=("apt-mark",))
+    assert p.returncode == 0, p.stderr
+    assert "skip  packages  apt-mark not found" in p.stdout
+
+
+def test_badly_encoded_path_is_printed_escaped(machine):
+    p, _ = machine(**{"du-tmp": f"{1 * G}\t/tmp/caf\udce9\n{1 * G}\t/tmp\n"})
+    assert p.returncode == 1, p.stderr
+    assert "/tmp/caf\\udce9 1.0G" in p.stdout
 
 
 CHECK_NAMES = ["space", "upgrade", "dpkg", "apt-cache", "journal", "kernels", "tmp"]

@@ -64,11 +64,18 @@ popup already reports them. Exit 3 and 64 mark the unit failed
 Ranked by value. Sizes measured on 2026-12-01.
 
 1. **apt pre-upgrade guard.** An apt hook (`DPkg::Pre-Invoke` in
-   `/etc/apt/apt.conf.d/`) that runs `storage-doctor --only upgrade,dpkg -q`
-   and stops apt when the result is critical. This stops the incident at the
-   moment it starts, instead of at the next daily run. Needs a root-owned file,
-   so it would go under `system/` like `system/systemd-sleep`, with an
-   install step.
+   `/etc/apt/apt.conf.d/`) that runs `storage-doctor --only upgrade -q` and
+   stops apt when the upgrade would not fit. This stops the incident at the
+   moment it starts, instead of at the next daily run. Needs a root-owned
+   file, so it would go under `system/` like `system/systemd-sleep`, with an
+   install step. Open points, to verify with sudo before building:
+   - Leave the `dpkg` check out of the hook: a critical dpkg state would also
+     block `apt-get -f install`, the command that repairs it.
+   - The hook runs as root, whose `PATH` has no `~/.local/bin`: call the
+     script by its full path.
+   - The `upgrade` check simulates `apt upgrade`, not `apt install X`. The
+     hook would need the size of the actual transaction, which dpkg does not
+     pass to `Pre-Invoke` (`DPkg::Pre-Install-Pkgs` gets the .deb list).
 2. **Docker check.** `/var/lib/docker` is on `/`. Today `docker system df`
    shows 865M of images, all reclaimable. Warn over a size limit, fix:
    `docker image prune -a`. Skips when docker is not installed.
