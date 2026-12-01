@@ -13,6 +13,8 @@ action that unpacks a .deb names the file.  The guard adds up:
 
 and stops apt (exit 10) when that is more than the free space on /.  Stopping
 here leaves nothing half installed, unlike running out of space inside dpkg.
+-o StorageGuard::MarginMB=N sets the margin; a huge value forces a block,
+which is how to test the guard without filling the disk.
 
 The guard never blocks apt because of its own problem: a missing tool, input
 it cannot read, or a bug all exit 0 with a warning.  To skip it for one run:
@@ -30,6 +32,7 @@ from urllib.parse import unquote
 BLOCK = 10  # the only exit status that stops apt (see 99apt-space-guard)
 MARGIN = 256 * 1024 ** 2
 DISABLE = "StorageGuard::Disable"
+MARGIN_MB = "StorageGuard::MarginMB"
 
 
 def run(cmd):
@@ -67,6 +70,7 @@ def guard(text):
     config, debs = parse(text)
     if config.get(DISABLE, "").lower() in ("1", "true", "yes"):
         return 0, f"apt-space-guard: skipped ({DISABLE})"
+    margin = int(config[MARGIN_MB]) * 1024 ** 2 if MARGIN_MB in config else MARGIN
     if not debs:
         return 0, ""  # only configuring or removing: nothing to unpack
     new = [int(run(["dpkg-deb", "-f", deb, "Installed-Size"]).strip()) * 1024
@@ -77,14 +81,14 @@ def guard(text):
             sizes = run(["dpkg-query", "-W", "-f=${Installed-Size}\n", pkg]).split()
             old += int(sizes[0]) * 1024 if sizes and sizes[0].isdecimal() else 0
     growth = max(0, sum(new) - old)
-    need = growth + max(new) + MARGIN
+    need = growth + max(new) + margin
     free = int(run(["df", "-B1", "--output=avail", "/"]).split()[-1])
     if need <= free:
         return 0, ""
     return BLOCK, (
         f"apt-space-guard: stopped apt before dpkg ran, nothing was changed.\n"
         f"  {len(debs)} packages need about {human(need)} on / "
-        f"(growth {human(growth)}, unpack {human(max(new))}, margin {human(MARGIN)}), "
+        f"(growth {human(growth)}, unpack {human(max(new))}, margin {human(margin)}), "
         f"only {human(free)} free.\n"
         f"  Free space first: storage-doctor --packages, sudo journalctl --vacuum-size=100M.\n"
         f"  The .debs stay in /var/cache/apt/archives; sudo apt-get clean removes them.\n"

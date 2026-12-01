@@ -133,3 +133,11 @@ def test_conf_line_stops_apt_only_on_exit_10(tmp_path, status, apt_goes_on):
 def test_conf_asks_for_protocol_version_2():
     assert 'DPkg::Tools::Options::/usr/local/sbin/apt-space-guard::Version "2";' in CONF.read_text()
     assert conf_command().startswith("/usr/local/sbin/apt-space-guard ")
+
+
+def test_margin_option_can_force_a_block(guard):
+    # How to test the installed hook without filling the disk.
+    stdin = hook_input(deb("zstd"), config=["StorageGuard::MarginMB=10000000"])
+    p = guard(stdin, free=20000 * M, debs={"zstd_1.0_amd64.deb": 2000})
+    assert p.returncode == 10
+    assert "margin 9.5T" in p.stderr

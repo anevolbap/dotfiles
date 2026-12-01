@@ -77,6 +77,7 @@ configures or removes packages is never stopped, so it cannot block the
 ```bash
 make apt-hook                                      # install (sudo): root-owned copies
 sudo apt -o StorageGuard::Disable=true install X   # skip the guard for one run
+sudo apt -o StorageGuard::MarginMB=10000000 install --reinstall zstd  # force a block (test)
 sudo rm /usr/local/sbin/apt-space-guard /etc/apt/apt.conf.d/99apt-space-guard  # remove
 ```
 
