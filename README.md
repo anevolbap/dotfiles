@@ -20,6 +20,7 @@ packages. The `Makefile` links each one into place.
 | `dunst/`       | dunst notification daemon, replaces xfce4-notifyd | `~`                        |
 | `sway/`        | sway window manager config                      | `~`                          |
 | `system/`      | systemd-sleep hook (needs root, uses `ln`)      | `/lib/systemd/system-sleep`  |
+| `system/apt/`  | apt hook `apt-space-guard` (`make apt-hook`, root-owned copy) | `/usr/local/sbin`, `/etc/apt/apt.conf.d` |
 
 Other directories:
 
@@ -56,13 +57,14 @@ orderless, consult, embark, corfu, and cape. Python uses eglot with the
 - `claude-token-report`: shows where Claude Code tokens go, from the transcripts.
 - `corne-rgb-alert`: makes the Corne blink over Raw HID (see [docs/corne-rgb-alert.md](docs/corne-rgb-alert.md)).
 - `doctor`: one entry point for the `*-doctor` scripts: `doctor storage` runs `storage-doctor`, `doctor sleep` runs `sleep-doctor`.
+- `doctorlib.py`: code the `*-doctor` scripts share (running tools, the parser, notifications, the claude hand-off).
 - `notify-when-done`: runs a command and sends a desktop notification when it ends.
 - `org-agent-apply`: applies the triage proposals ticked in `review-triage.org`.
 - `org-review-triage`: runs Claude headless to propose actions for the REVIEW entries in `tasks.org`.
 - `osd`: changes volume or brightness and shows the level in a dunst popup.
 - `roam-problem`: writes a problem and fix note into org-roam (`$ROAM_DIR`, default `~/org/roam-notes`).
 - `sleep-doctor`: finds out why a resume from suspend ended in a black screen.
-- `storage-doctor`: checks free space on `/` and `/home`, room for the pending apt upgrade, half-configured packages, apt cache, journal, old kernels and `/tmp`. `--packages` lists large packages not used since install. A daily user timer runs it with `--notify`. See [docs/storage-doctor.md](docs/storage-doctor.md).
+- `storage-doctor`: checks free space on `/` and `/home`, room for the pending apt upgrade, half-configured packages, apt cache, journal, old kernels, `/tmp`, Docker and the package caches in `$HOME`. `--packages` lists large packages not used since install, `--json` and `--agent` hand the report on. A daily user timer runs it with `--notify`. See [docs/storage-doctor.md](docs/storage-doctor.md).
 
 ### systemd user units
 
