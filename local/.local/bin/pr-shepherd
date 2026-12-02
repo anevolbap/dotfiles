@@ -18,6 +18,17 @@ report failure before the run ends. The first time a PR is seen only records
 it. A PR that cannot be fetched is reported and keeps its last state. A PR
 already seen as merged is not fetched again. PRs are fetched in parallel.
 
+Merges and closes:
+- my PR merged, with "state" in PR_SHEPHERD_ACT: a headless run that only
+  updates the tracker entry (MERGED, :STATUS:, Done: line, follow-up issues).
+  It touches no git state: wt-gc removes the worktree and branch
+  WT_GC_MERGED_DAYS days (default 7) after the merge. A merged PR whose
+  update has not run yet (seen before "state" was in ACT) gets it on the
+  next poll;
+- my PR merged without "state" in ACT, or a merged review entry (no
+  :BRANCH:): a notification naming the command to run;
+- closed without merge: a critical notification, never a run.
+
 A change whose kind is listed in PR_SHEPHERD_ACT (comma-separated, for example
 "review,ci"; empty by default) starts a headless run, at most 3 per poll, one
 at a time. Any other change only prints
@@ -85,6 +96,7 @@ CLAUDE = os.environ.get("PR_SHEPHERD_CLAUDE", f"{HOME}/.local/bin/claude")
 ACT = {k for k in os.environ.get("PR_SHEPHERD_ACT", "").replace(" ", "").split(",") if k}
 GLOBS = os.environ.get("WT_GC_GLOBS", "").split()
 MAX_RUNS = 3
+KEEP_DAYS = os.environ.get("WT_GC_MERGED_DAYS", "7")  # wt-gc keeps a merged worktree this long
 BUDGET = "5"
 TIMEOUT = 45 * 60
 
@@ -104,10 +116,12 @@ DENIED = [
     "Bash(gh pr merge:*)", "Bash(gh pr close:*)", "Bash(gh issue create:*)",
 ]
 
-RULES = """How to work:
+HOW = """How to work:
 - Nobody can answer a question or approve a prompt, and a command that needs approval is refused. If a command is refused, do not try another way: record it as a decision and stop.
 - Run one simple command per Bash call: no pipes, `;`, `&&` or `cd`. Read files with the Read and Grep tools. `git`, `gh`, `uv run` and `rg` work.
-- Put scratch files (repro scripts, notes) under {drafts}/scratch/, never in the repository: you cannot delete files there.
+- Put scratch files (repro scripts, notes) under {drafts}/scratch/, never in the repository: you cannot delete files there."""
+
+RULES = HOW + """
 
 What you do on your own on this PR, which Pablo authored: commits (one per review point or decision), the push to its branch, replies on review threads, comments in the PR conversation, edits of the PR title or body, re-requesting review from past reviewers, and `gh pr ready`. Before you post any text, follow ~/.claude/oss-contributions.md: (1) check every factual claim with a command, and cut or rewrite any claim you cannot prove; (2) review the text against its style rules; (3) check the PR timeline so nothing is posted twice. Write the text to {drafts}/{slug}-<short-name>.md first and post it with `-F body=@<file>`.
 
@@ -131,6 +145,21 @@ Ticked lines:
 A ticked `decide:` line means: take the recommended option, unless the line says (chose: ...), then take that. A ticked `approve:` line means: post that draft, after the three checks below; fix the draft first if a check fails. Read {config}/commands/resume-entry.md and the entry for context, but act only on these lines. You are in the worktree {worktree}. Rewrite each ticked line as `- [X] decided [YYYY-MM-DD]: <the question>, <what you did>` or `- [X] posted [YYYY-MM-DD]: <what>, <link>`.
 
 """ + RULES
+
+
+MERGE_PROMPT = """You run unattended, started by pr-shepherd: {repo}#{number}, tracked as "{slug}", was merged.
+
+Update only that tracker entry, with the track skill. Git cleanup is not yours: wt-gc removes the worktree and the local branch {keep_days} days after the merge. Do not run any git command that changes something, and do not post, comment or create anything on GitHub.
+
+1. Check the merge: `gh pr view {number} -R {repo} --json state,mergedAt,mergedBy,mergeCommit`. If the state is not MERGED, change nothing and say so.
+2. Set the heading keyword to MERGED and :STATUS: to `merged [<mergedAt date>]`. Tick the Pending boxes the merge finished. Leave a box open only for real work left after the merge.
+3. Remove the NEXT: line, unless work is left; then NEXT: names that work.
+4. Add a dated Done: line in the Context: `Merged by <login> as <short merge commit>; wt-gc removes the worktree and branch after <mergedAt date + {keep_days} days>.`
+5. Read the last comments of the PR (`gh api repos/{repo}/issues/{number}/comments`). If a maintainer names a follow-up issue, add it as a new TODO entry next to this one, with :ISSUE:, :PARENT: {slug} and `NEXT: assess it`.
+
+""" + HOW + """
+
+End with one line of at most 120 characters that says what you did."""
 
 
 def open_entries(paths):
@@ -271,13 +300,16 @@ def notify(title, body, urgent=False):
         pass
 
 
-def run_entry(entry, trigger, ticked=None):
+def run_entry(entry, trigger, ticked=None, merged=False):
     """Start one headless run for the entry; with `ticked`, apply those
-    decisions instead of following the trigger. Returns (ok, message)."""
+    decisions instead of following the trigger; with `merged`, only update
+    the tracker after the merge. Returns (ok, message)."""
     slug = entry["slug"]
     if not entry["branch"]:
         return False, "no :BRANCH: in the entry"
     worktree = find_worktree(entry["branch"])
+    if not worktree and merged:
+        worktree = os.path.dirname(entry["org"])  # the tracker update needs no checkout
     if not worktree:
         return False, f"no worktree has {entry['branch']} checked out"
     if org_unsaved(entry["org"]):
@@ -289,11 +321,14 @@ def run_entry(entry, trigger, ticked=None):
         except BlockingIOError:
             return False, "another run holds the lock"
         config = f"{HOME}/.claude-work" if entry["org"].endswith("work.org") else f"{HOME}/.claude"
-        note = sync_worktree(worktree)
+        note = None if merged else sync_worktree(worktree)
         if note:
             trigger = f"{trigger}. {note}"
         os.makedirs(DRAFTS, exist_ok=True)
-        if ticked:
+        if merged:
+            prompt = MERGE_PROMPT.format(repo=entry["repo"], number=entry["number"], slug=slug,
+                                         keep_days=KEEP_DAYS, drafts=DRAFTS)
+        elif ticked:
             prompt = DECIDE_PROMPT.format(ticked="\n".join(ticked), config=config, slug=slug,
                                           worktree=worktree, drafts=DRAFTS)
         else:
@@ -326,6 +361,13 @@ def run_entry(entry, trigger, ticked=None):
         notify(f"pr-shepherd: {slug}", summary)
     cost = out.get("total_cost_usd")
     return ok, summary + (f" (${cost:.2f})" if isinstance(cost, (int, float)) else "")
+
+
+def merge_due(entry, old):
+    """True when a merged PR of mine still needs its tracker update: "state"
+    is in ACT and no merge run has finished for it."""
+    return (bool(entry["branch"]) and "state" in ACT and old is not None
+            and not old.get("tracked"))
 
 
 def run_one(slug):
@@ -380,9 +422,11 @@ def main(argv):
         print(f"pr-shepherd: cannot reach GitHub: {e}")
         return 1
     entries = open_entries(ORG_FILES)
-    # A merged PR cannot change state again; skip it until its entry closes.
+    # A merged PR cannot change state again; skip it until its entry closes,
+    # unless its tracker update is still due.
     todo = [e for e in entries
-            if seen.get(f"{e['repo']}#{e['number']}", {}).get("state") != "merged"]
+            if seen.get(f"{e['repo']}#{e['number']}", {}).get("state") != "merged"
+            or merge_due(e, seen.get(f"{e['repo']}#{e['number']}"))]
 
     def attempt(entry):
         try:
@@ -401,11 +445,24 @@ def main(argv):
             continue
         old = seen.get(key)
         found = changes(old, new) if old is not None else []
-        if found:
+        if new["state"] == "merged" and merge_due(entry, old):
+            n_changed += bool(found)
+            if n_runs >= MAX_RUNS:
+                continue  # keep the old state, the next poll runs it
+            n_runs += 1
+            ok, msg = run_entry(entry, "merged", merged=True)
+            print(f"{'ran' if ok else 'run failed'} {slug} (merged): {msg}")
+            if not ok:
+                continue
+            new["tracked"] = True
+        elif found:
             n_changed += 1
             trigger = ", ".join(text for _, text in found)
-            if new["state"] in ("merged", "closed"):
-                # Cleanup deletes branches, which needs my yes: tell me, never run.
+            if new["state"] == "closed":
+                notify(f"pr-shepherd: {slug}", "closed without merge, decide what next", urgent=True)
+                print(f"notified {slug} ({trigger}): closed without merge")
+            elif new["state"] == "merged":
+                # "state" is not in ACT, or a review entry: tell me, never run.
                 command = "pr-cleanup" if entry["branch"] else "resume-entry"
                 notify(f"pr-shepherd: {slug}", f"{trigger}, run /{command} {slug}")
                 print(f"notified {slug} ({trigger}): run /{command} {slug}")

@@ -456,8 +456,8 @@ def test_entry_without_branch_only_notifies(env):
     assert len(notifications(env)) == 1
 
 
-def test_merge_notifies_with_the_cleanup_command_and_never_runs(env):
-    env.env["PR_SHEPHERD_ACT"] = "review,comment,ci,state"
+def test_merge_without_state_in_act_notifies_with_the_cleanup_command(env):
+    env.env["PR_SHEPHERD_ACT"] = "review,comment,ci"
     env.run()
     env.set_pr(state="closed", merged=True)
     assert "notified reject-duplicate-dates (merged)" in env.run()
@@ -471,3 +471,58 @@ def test_merge_without_act_still_notifies(env):
     env.set_pr(state="closed", merged=False)
     assert "notified reject-duplicate-dates (closed)" in env.run()
     assert len(notifications(env)) == 1
+
+
+def test_merge_updates_the_tracker_and_leaves_git_to_wt_gc(env):
+    env.env["PR_SHEPHERD_ACT"] = "state"
+    env.run()
+    env.set_pr(state="closed", merged=True)
+    assert "ran reject-duplicate-dates (merged)" in env.run()
+    [call] = env.calls()
+    prompt = call["args"][-1]
+    assert "was merged" in prompt and "wt-gc removes the worktree" in prompt
+    assert "7 days after the merge" in prompt
+    assert "Do not run any git command that changes something" in prompt
+    assert env.worktree.is_dir()
+    assert "1 merged skipped" in env.run()
+    assert len(env.calls()) == 1
+
+
+def test_merged_entry_seen_before_act_catches_up_once(env):
+    env.run()
+    env.set_pr(state="closed", merged=True)
+    env.run()
+    assert env.calls() == []
+    env.env["PR_SHEPHERD_ACT"] = "state"
+    assert "ran reject-duplicate-dates (merged)" in env.run()
+    env.run()
+    assert len(env.calls()) == 1
+
+
+def test_failed_merge_run_tries_again(env):
+    env.env.update(PR_SHEPHERD_ACT="state", FAKE_CLAUDE_FAIL="1")
+    env.run()
+    env.set_pr(state="closed", merged=True)
+    assert "run failed reject-duplicate-dates" in env.run()
+    del env.env["FAKE_CLAUDE_FAIL"]
+    assert "ran reject-duplicate-dates" in env.run()
+    assert len(env.calls()) == 2
+
+
+def test_close_without_merge_is_critical_and_never_runs(env):
+    env.env["PR_SHEPHERD_ACT"] = "state"
+    env.run()
+    env.set_pr(state="closed", merged=False)
+    env.run()
+    assert env.calls() == []
+    [line] = notifications(env)
+    assert line.startswith("-u critical pr-shepherd: reject-duplicate-dates closed without merge")
+
+
+def test_merge_run_works_without_the_worktree(env):
+    env.env["PR_SHEPHERD_ACT"] = "state"
+    env.run()
+    git("-C", str(env.worktree), "worktree", "remove", str(env.worktree))
+    env.set_pr(state="closed", merged=True)
+    assert "ran reject-duplicate-dates (merged)" in env.run()
+    assert env.calls()[0]["cwd"] == str(env.org.parent)
