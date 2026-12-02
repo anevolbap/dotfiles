@@ -404,7 +404,11 @@ def main(argv):
         if found:
             n_changed += 1
             trigger = ", ".join(text for _, text in found)
-            if ACT & {kind for kind, _ in found} and n_runs < MAX_RUNS:
+            if not entry["branch"]:
+                # A PR I review, not mine: nothing for a run to change, so tell me.
+                notify(f"pr-shepherd: {slug}", trigger)
+                print(f"notified {slug} ({trigger}): no :BRANCH:, review entry")
+            elif ACT & {kind for kind, _ in found} and n_runs < MAX_RUNS:
                 n_runs += 1
                 ok, msg = run_entry(entry, trigger)
                 print(f"{'ran' if ok else 'run failed'} {slug} ({trigger}): {msg}")

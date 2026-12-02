@@ -441,3 +441,16 @@ def test_failed_run_is_critical(env):
     env.env["FAKE_CLAUDE_FAIL"] = "1"
     env.run("--run-one", "reject-duplicate-dates", expect=1)
     assert notifications(env)[0].startswith("-u critical pr-shepherd: reject-duplicate-dates run failed")
+
+
+def test_entry_without_branch_only_notifies(env):
+    env.org.write_text(env.org.read_text().replace(":BRANCH: feat/dup-dates\n", ""))
+    env.env["PR_SHEPHERD_ACT"] = "comment"
+    env.run()
+    env.set_pr(comments=["author"])
+    assert "notified reject-duplicate-dates (1 new comment(s))" in env.run()
+    assert env.calls() == []
+    [line] = notifications(env)
+    assert line.startswith("pr-shepherd: reject-duplicate-dates 1 new comment(s)")
+    env.run()
+    assert len(notifications(env)) == 1
