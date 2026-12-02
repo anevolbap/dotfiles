@@ -25,7 +25,27 @@ Without -R, gh picks its target from the clone, and in a fork clone
 counts as someone else's repository for gh writes.
 
 The target repository is read where the command runs, which may differ from
-the session's cwd: `git -C <path>` and `cd <path> &&` are followed.
+the session's cwd: `git -C <path>`, `git --git-dir <path>` and `cd <path> &&`
+are followed. When one part of a command blocks and another asks, it blocks.
+
+Deny by default. These ask, even in my own repositories:
+- git or gh anywhere in a command other than as its first word: after uv run,
+  env, xargs, timeout, sh -c, python -c, awk, find -exec, in $(...) or
+  backticks, or on a later line. echo, printf, cat, grep, rg and jq do not
+  run their arguments, so text in them passes; so does text in a git or gh
+  command, such as a commit message or a comment body.
+- a gh api call with a flag, method or argument it does not know; gh api
+  graphql with a mutation or with a query it cannot read (from a file or
+  --input). gh api flags are read in every form gh accepts (-XPUT, -X=PUT,
+  --method=PUT, -fk=v, --field=k=v, --input=f, -H x), and so is -R
+  (-Rowner/repo, -R=owner/repo, or before the subcommand).
+- a gh command it does not know, such as an alias or an extension.
+- git -c, --config-env or GIT_CONFIG_* that set alias.*, remote.*, url.* or
+  include*; a git alias; git push with --delete, -d, --mirror, --prune,
+  --force*, -f, --receive-pack, --exec, or a +refspec or :refspec.
+
+When PR_SHEPHERD_RUN is set (an unattended pr-shepherd run), every ask
+becomes a block: nobody is there to answer.
 """
 
 from __future__ import annotations
@@ -50,6 +70,40 @@ OPERATORS = {"&&", "||", ";", "|", "&", "\n"}
 PR_WRITE_RE = re.compile(
     r"/?repos/([^/]+/[^/]+)/(?:pulls/(\d+)/(comments/\d+/replies|requested_reviewers)"
     r"|issues/(\d+)/(comments)|pulls/(\d+)())")
+
+# Top-level gh commands; anything else is an alias or an extension.
+GH_COMMANDS = {
+    "agent-task", "alias", "api", "attestation", "auth", "browse", "cache", "co", "codespace",
+    "cs", "completion", "config", "copilot", "extension", "ext", "gist", "gpg-key", "help",
+    "issue", "label", "org", "pr", "preview", "project", "release", "repo", "ruleset", "rs",
+    "run", "search", "secret", "ssh-key", "status", "variable", "workflow", "version",
+    "--version", "--help", "-h",
+}
+# gh api flags (gh api --help), by long name.
+API_SHORT = {"-X": "--method", "-f": "--raw-field", "-F": "--field", "-H": "--header",
+             "-q": "--jq", "-t": "--template", "-p": "--preview", "-i": "--include"}
+API_VALUES = {"--method", "--raw-field", "--field", "--header", "--jq", "--template",
+              "--preview", "--input", "--hostname", "--cache"}
+API_SWITCHES = {"--include", "--paginate", "--silent", "--slurp", "--verbose"}
+METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"}
+
+# git global options that take the next word as their value.
+GIT_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env",
+                     "--super-prefix"}
+# Config that can change what git runs or where it pushes.
+RISKY_CONFIG = ("alias.", "remote.", "url.", "include")
+# git push options that delete, overwrite or run a command. git accepts any
+# unambiguous prefix (--del), so prefixes count too.
+RISKY_PUSH = ("delete", "mirror", "prune", "force", "force-with-lease", "force-if-includes",
+              "receive-pack", "exec")
+
+# Commands that never run their arguments, and interpreters that run stdin.
+DATA = {"echo", "printf", "cat", "grep", "rg", "jq"}
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3", "perl", "ruby", "node"}
+# git or gh as a word of its own, as a token, and as the start of $(...).
+WORD_RE = re.compile(r"(?<![\w.-])(?:git|gh)(?![\w./-])")
+BARE_RE = re.compile(r"[$`(){}!<>]*(?:\S*/)?(?:git|gh)[`(){};]*")
+SUBST_RE = re.compile(r"(?:\$\(|`|[<>]\()\s*([^\s()`;|&]*)")
 
 
 def owner_of(url):
@@ -105,11 +159,32 @@ def segments(tokens):
         yield seg
 
 
+def risky_push(args):
+    """The first push option or refspec that deletes, overwrites or runs a
+    command, or None."""
+    skip = False
+    for a in args:
+        if skip:
+            skip = False
+        elif a in ("-o", "--push-option"):
+            skip = True
+        elif a.startswith("--"):
+            name = a[2:].split("=", 1)[0]
+            if len(name) > 1 and any(o.startswith(name) for o in RISKY_PUSH):
+                return a
+        elif a.startswith("-"):
+            if set(a[1:].split("o", 1)[0]) & {"f", "d"}:  # -o takes the rest as its value
+                return a
+        elif a.startswith(("+", ":")):
+            return a
+    return None
+
+
 def check_push(cwd, args):
-    """args: the tokens after `push`. Returns a block reason or None."""
+    """args: the tokens after `push`. Returns ('block'|'ask', reason) or None."""
     if "$" in cwd:
-        return (f"Blocked: cannot tell which repository this push runs in ({cwd}). "
-                "Use a literal path with git -C or cd, not a shell variable.")
+        return "block", (f"Blocked: cannot tell which repository this push runs in ({cwd}). "
+                         "Use a literal path with git -C or cd, not a shell variable.")
     remote = None
     skip = False
     for a in args:
@@ -128,26 +203,72 @@ def check_push(cwd, args):
     remote = remote or default_push_remote(cwd)
     url = remote_url(cwd, remote)
     owner = owner_of(url) if url else None
-    if owner == "" or owner in OWNERS:
+    if owner != "" and owner not in OWNERS:
+        where = f"{remote} ({url})" if url and url != remote else remote
+        return "block", (f"Blocked: git push to {where}, which is not one of my repositories "
+                         f"({', '.join(sorted(OWNERS))}). Push to my fork and leave the "
+                         "upstream step to me.")
+    risky = risky_push(args)
+    if risky:
+        return "ask", f"git push {risky} deletes, overwrites or runs a command. Approve?"
+    return None
+
+
+def check_git(cwd, args):
+    """args: the tokens after `git`. Returns ('block'|'ask', reason) or None."""
+    run_cwd, i = cwd, 0
+    while i < len(args) and args[i].startswith("-"):
+        opt, value = args[i], ""
+        if opt.startswith("--") and "=" in opt:
+            opt, value = opt.split("=", 1)
+            i += 1
+        elif opt in GIT_VALUE_OPTIONS and i + 1 < len(args):
+            value = args[i + 1]
+            i += 2
+        else:
+            i += 1
+        if opt in ("-C", "--git-dir"):
+            run_cwd = os.path.join(run_cwd, os.path.expanduser(value))
+        elif opt in ("-c", "--config-env") and value.lower().startswith(RISKY_CONFIG):
+            return "ask", (f"git {opt} {value.split('=')[0]} can change what git runs or "
+                           "where it pushes. Approve?")
+    if i == len(args):
         return None
-    where = f"{remote} ({url})" if url and url != remote else remote
-    return (f"Blocked: git push to {where}, which is not one of my repositories "
-            f"({', '.join(sorted(OWNERS))}). Push to my fork and leave the upstream "
-            "step to me.")
+    if args[i] == "push":
+        return check_push(run_cwd, args[i + 1:])
+    if re.fullmatch(r"[\w-]+", args[i]) and git_out(run_cwd, "config", "--get",
+                                                    f"alias.{args[i]}"):
+        return "ask", f"git {args[i]} is an alias, which may run anything. Approve?"
+    return None
+
+
+def split_repo(args):
+    """The -R/--repo values in any form gh accepts (-R x, -Rx, -R=x,
+    --repo x, --repo=x), and the other args."""
+    repos, rest, i = [], [], 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-R", "--repo"):
+            repos.append(args[i + 1] if i + 1 < len(args) else "")
+            i += 1
+        elif a.startswith("--repo="):
+            repos.append(a[len("--repo="):])
+        elif a.startswith("-R"):
+            repos.append(a[2:].removeprefix("="))
+        else:
+            rest.append(a)
+        i += 1
+    return repos, rest
 
 
 def gh_target_owners(cwd, args):
     """Owners named by -R/--repo or by github.com URLs; None if none named."""
-    owners = set()
-    for i, a in enumerate(args):
-        if a in ("-R", "--repo") and i + 1 < len(args):
-            owners.add(args[i + 1].split("/")[0])
-        elif a.startswith("--repo="):
-            owners.add(a.split("=", 1)[1].split("/")[0])
-        else:
-            m = GITHUB_RE.search(a)
-            if m:
-                owners.add(m.group(1))
+    repos, rest = split_repo(args)
+    owners = {r.split("/")[0] for r in repos}
+    for a in rest:
+        m = GITHUB_RE.search(a)
+        if m:
+            owners.add(m.group(1))
     return owners or None
 
 
@@ -155,47 +276,77 @@ def check_gh(cwd, args):
     """args: the tokens after `gh`. Returns an ask reason or None."""
     if not args:
         return None
+    if args[0] not in GH_COMMANDS:
+        return f"gh {args[0]} is not a gh command (an alias or an extension?). Approve?"
     if args[0] == "api":
         return check_gh_api(cwd, args[1:])
-    if len(args) < 2 or args[1] not in GH_WRITES.get(args[0], ()):
+    sub = next((a for a in split_repo(args[1:])[1] if not a.startswith("-")), None)
+    if sub not in GH_WRITES.get(args[0], ()):
         return None
-    if args[:2] == ["pr", "ready"] and routine_ready(cwd, args[2:]):
-        return None
-    owners = gh_target_owners(cwd, args[2:])
+    if [args[0], sub] == ["pr", "ready"]:
+        rest = list(args[1:])
+        rest.remove("ready")
+        if routine_ready(cwd, rest):
+            return None
+    owners = gh_target_owners(cwd, args[1:])
     mine = owners <= OWNERS if owners is not None else clone_is_mine(cwd)
     if mine:
         return None
     target = ", ".join(sorted(owners)) if owners else "the parent of this clone"
-    return f"gh {args[0]} {args[1]} writes to {target}, outside my repositories. Approve?"
+    return f"gh {args[0]} {sub} writes to {target}, outside my repositories. Approve?"
+
+
+def api_args(args):
+    """(flags, positionals) of `gh api`, each flag as (long name, value), or
+    None when a flag is not one gh api knows."""
+    flags, positionals, rest = [], [], list(args)
+    while rest:
+        a = rest.pop(0)
+        if a == "--":
+            positionals += rest
+            break
+        if not a.startswith("-") or a == "-":
+            positionals.append(a)
+            continue
+        if a.startswith("--"):
+            name, sep, value = a.partition("=")
+            attached = bool(sep)
+        else:  # -XPUT, -X=PUT, -fk=v
+            name, value, attached = API_SHORT.get(a[:2]), a[2:].removeprefix("="), len(a) > 2
+        if name in API_SWITCHES and not attached:
+            flags.append((name, ""))
+        elif name in API_VALUES:
+            if not attached:
+                if not rest:
+                    return None
+                value = rest.pop(0)
+            flags.append((name, value))
+        else:
+            return None
+    return flags, positionals
 
 
 def check_gh_api(cwd, args):
-    method, has_fields, path, skip = None, False, None, False
-    fields = []
-    for i, a in enumerate(args):
-        if skip:
-            skip = False
-            continue
-        if a in ("-X", "--method") and i + 1 < len(args):
-            method, skip = args[i + 1].upper(), True
-        elif a.startswith("--method="):
-            method = a.split("=", 1)[1].upper()
-        elif a in ("-f", "-F", "--field", "--raw-field", "--input"):
-            has_fields, skip = True, True
-            fields.append((a, args[i + 1] if i + 1 < len(args) else ""))
-        elif not a.startswith("-") and path is None:
-            path = a
-    if path == "graphql":
-        if "mutation" not in " ".join(args):
+    parsed = api_args(args)
+    methods = [v.upper() for f, v in parsed[0] if f == "--method"] if parsed else []
+    if parsed is None or len(parsed[1]) != 1 or not set(methods) <= METHODS:
+        return "gh api with flags or arguments it cannot read counts as a write. Approve?"
+    (flags, [path]), method = parsed, (methods[-1] if methods else None)
+    fields = [(f, v) for f, v in flags if f in ("--raw-field", "--field", "--input")]
+    if path.strip("/") == "graphql":
+        unread = any(f == "--input" or f == "--field" and v.partition("=")[2].startswith("@")
+                     for f, v in fields)
+        if "mutation" not in " ".join(args) and not unread:
             return None
-        return "gh api graphql mutation: the target owner cannot be checked. Approve?"
-    write = (method or ("POST" if has_fields else "GET")) != "GET"
+        return ("gh api graphql mutation, or a query it cannot read: the target owner "
+                "cannot be checked. Approve?")
+    write = (method or ("POST" if fields else "GET")) != "GET"
     if not write:
         return None
-    m = re.match(r"^/?repos/([^/]+)/", path or "")
-    if m and m.group(1) in OWNERS:
+    m = re.match(r"^/?repos/([^/]+)/", path)
+    if m and m.group(1) in OWNERS and ".." not in path and "%" not in path:
         return None
-    if routine_api(cwd, method or "POST", path or "", fields):
+    if routine_api(cwd, method or "POST", path, fields):
         return None
     return f"gh api {method or 'POST'} {path} writes outside my repositories. Approve?"
 
@@ -217,18 +368,10 @@ def my_pr(cwd, repo, number):
 
 def routine_ready(cwd, args):
     """`gh pr ready <N> [-R owner/repo]` on a PR I authored."""
-    number, repo, rest = None, "{owner}/{repo}", list(args)
-    while rest:
-        a = rest.pop(0)
-        if a in ("-R", "--repo") and rest:
-            repo = rest.pop(0)
-        elif a.startswith("--repo="):
-            repo = a.split("=", 1)[1]
-        elif a.isdigit() and number is None:
-            number = a
-        else:
-            return False
-    return number is not None and my_pr(cwd, repo, number)
+    repos, rest = split_repo(args)
+    if len(repos) > 1 or len(rest) != 1 or not rest[0].isdigit():
+        return False
+    return my_pr(cwd, repos[0] if repos else "{owner}/{repo}", rest[0])
 
 
 def routine_api(cwd, method, path, fields):
@@ -245,7 +388,7 @@ def routine_api(cwd, method, path, fields):
         if flag == "--input" or "=" not in value:
             return False
         key, val = value.split("=", 1)
-        if flag in ("-F", "--field") and val.startswith("@") and key != "body":
+        if flag == "--field" and val.startswith("@") and key != "body":
             return False
         pairs.append((key, val))
     keys = [k for k, _ in pairs]
@@ -268,44 +411,63 @@ def routine_api(cwd, method, path, fields):
 
 
 
+def command_name(token):
+    """`gh` for gh, /usr/bin/gh, (gh and $(gh."""
+    return os.path.basename(token.lstrip("$`(){}!<>"))
+
+
+def wrapped(seg, command):
+    """An ask reason when git or gh may run in this segment other than as its
+    first word, or None."""
+    name = command_name(seg[0])
+    runs_args = (name not in DATA | {"git", "gh"}
+                 or name == "rg" and any(t.startswith("--pre") for t in seg))
+    found = (any(BARE_RE.fullmatch(t) for t in seg[1:])
+             or runs_args and any(WORD_RE.search(t) for t in seg[1:])
+             or name in SHELLS and WORD_RE.search(command))
+    for t in seg:
+        for m in SUBST_RE.finditer(t):
+            first = command_name(m.group(1))
+            if first in ("git", "gh") or first not in DATA and WORD_RE.search(t[m.start():]):
+                found = True
+    if found:
+        return f"git or gh runs inside `{name}`, which this hook cannot check. Approve?"
+    return None
+
+
 def decide(command, cwd):
-    """Returns ('block'|'ask', reason) or None."""
+    """Returns ('block'|'ask', reason) or None. A block wins over an ask."""
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|")
         lexer.whitespace_split = True
         tokens = list(lexer)
     except ValueError:
-        if re.search(r"\bgit\b.*\bpush\b|\bgh\s+(pr|issue|release|api)\b", command):
+        if WORD_RE.search(command):
             return "ask", "Could not parse a command that may publish. Approve?"
         return None
 
+    found = []
     for seg in segments(tokens):
         while seg and re.match(r"^\w+=", seg[0]):  # VAR=value prefixes
+            if seg[0].startswith("GIT_CONFIG"):
+                found.append(("ask", f"{seg[0].split('=')[0]} changes git config. Approve?"))
             seg = seg[1:]
         if not seg:
             continue
-        if seg[0] == "cd" and len(seg) > 1:
+        reason = wrapped(seg, command)
+        if reason:
+            found.append(("ask", reason))
+        name = command_name(seg[0])
+        if name == "cd" and len(seg) > 1:
             cwd = os.path.join(cwd, os.path.expanduser(seg[1]))
-            continue
-        if seg[0] == "git":
-            run_cwd, i = cwd, 1
-            while i < len(seg) and seg[i].startswith("-"):
-                if seg[i] == "-C" and i + 1 < len(seg):
-                    run_cwd = os.path.join(cwd, os.path.expanduser(seg[i + 1]))
-                    i += 2
-                elif seg[i] == "-c" and i + 1 < len(seg):
-                    i += 2
-                else:
-                    i += 1
-            if i < len(seg) and seg[i] == "push":
-                reason = check_push(run_cwd, seg[i + 1:])
-                if reason:
-                    return "block", reason
-        elif seg[0] == "gh":
+        elif name == "git":
+            found.append(check_git(cwd, seg[1:]))
+        elif name == "gh":
             reason = check_gh(cwd, seg[1:])
             if reason:
-                return "ask", reason
-    return None
+                found.append(("ask", reason))
+    found = [f for f in found if f]
+    return next((f for f in found if f[0] == "block"), found[0] if found else None)
 
 
 def main():
@@ -320,6 +482,8 @@ def main():
     if result is None:
         return 0
     kind, reason = result
+    if kind == "ask" and os.environ.get("PR_SHEPHERD_RUN"):
+        kind, reason = "block", f"Blocked in an unattended pr-shepherd run: {reason}"
     if kind == "block":
         print(reason, file=sys.stderr)
         return 2

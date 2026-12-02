@@ -7,16 +7,22 @@
 
 Reads open entries (TODO, ONGOING, PAUSED) that have a :SLUG: and a GitHub
 :PR: in projects.org and work.org. For each PR it fetches over the REST API:
-the state (open, merged, closed), draft, the CI result of the head commit, and
-the number of reviews and comments by people other than me. It compares them
-with the last run, kept in ~/.local/state/pr-shepherd/seen.json.
+the state (open, merged, closed), draft, the author, the owner of the head
+repository, the CI result of the head commit, and the reviews and comments by
+people other than me. Bots (user.type Bot, or a login ending in [bot]) do not
+count. Reviews and comments are counted apart by author_association: the
+project's OWNER, MEMBER or COLLABORATOR, and anyone else (outside). It
+compares them with the last run, kept in ~/.local/state/pr-shepherd/seen.json.
 
 What counts as a change, by kind: state (merged, closed, reopened), ready
-(draft flipped), ci (turned failure or success), review, comment. CI going to
-pending is stored but not reported. Codecov checks are ignored, since they
-report failure before the run ends. The first time a PR is seen only records
-it. A PR that cannot be fetched is reported and keeps its last state. A PR
-already seen as merged is not fetched again. PRs are fetched in parallel.
+(draft flipped), ci (turned failure or success), review, comment, outside.
+CI going to pending is stored but not reported. Codecov checks are ignored,
+since they report failure before the run ends. A review or comment from
+outside the project only sends a notification and never starts a run. The
+first time a PR is seen only records it; so are review and comment counts in
+a seen.json written before outside counts existed. A PR that cannot be
+fetched is reported and keeps its last state. A PR already seen as merged is
+not fetched again. PRs are fetched in parallel.
 
 Merges and closes:
 - my PR merged, with "state" in PR_SHEPHERD_ACT: a headless run that only
@@ -35,6 +41,12 @@ at a time. Any other change only prints
 
     would run /resume-entry <slug>: CI failure, 1 new review (CHANGES_REQUESTED)
 
+Only my own PRs get runs. An entry whose PR someone else authored only
+notifies, like an entry without :BRANCH:, even when it has one; the merge
+update above still runs for it. While the entry has an open `- [ ] decide:`
+or `approve:` line, a change does not start a run either: it sends "waiting on
+your decide line" with the trigger, and is recorded as seen.
+
 A run:
 - works in the worktree that has the entry's :BRANCH: checked out, found in
   the clones under WT_GC_GLOBS (the wt-gc setting);
@@ -42,12 +54,20 @@ A run:
   the run when it could not;
 - is skipped when Emacs has unsaved changes in the entry's org file, or when
   another run holds the slug's lock;
+- is skipped, with a critical notification, unless {config}/settings.json
+  runs both claude-publish-guard and claude-branch-check as PreToolUse hooks
+  for Bash;
 - uses ~/.claude-work for work.org entries and ~/.claude for the rest;
 - runs `claude -p --permission-mode dontAsk` with a tool allowlist, a $5
-  budget and a 45-minute timeout. The PreToolUse hooks still apply, and in
-  dontAsk mode a hook that would ask refuses instead, so claude-publish-guard
-  decides what may be pushed or posted. Decisions go into the entry as
-  `- [ ] decide:` lines with the NEXT: line pointing at them;
+  budget and a 45-minute timeout. Edit and Write are denied in ~/.claude,
+  ~/.claude-work, ~/.local/bin, ~/.config and the dotfiles repositories, so a
+  run cannot change its own guard rails. The PreToolUse hooks still apply,
+  and the run has PR_SHEPHERD_RUN=1, which makes claude-publish-guard block
+  what it would ask; so the hook decides what may be pushed or posted.
+  When the PR branch is not in my repository, the run is told it cannot push:
+  it commits locally and sets NEXT: to the push command for me. Decisions go
+  into the entry as `- [ ] decide:` lines with the NEXT: line pointing at
+  them;
 - ends with a desktop notification. The session keeps the slug as its name.
 A run that is skipped or fails does not update seen.json, so the next poll
 tries again.
@@ -106,19 +126,25 @@ FAILED = {"failure", "timed_out", "cancelled", "action_required", "error"}
 
 ALLOWED = [
     "Read", "Edit", "Write", "Grep", "Glob", "Skill", "Agent", "TodoWrite",
-    "Bash(git:*)", "Bash(gh:*)", "Bash(uv:*)", "Bash(rg:*)", "Bash(ls:*)", "Bash(cat:*)",
-    "Bash(head:*)", "Bash(tail:*)", "Bash(sed -n:*)", "Bash(awk:*)", "Bash(date:*)",
-    "Bash(diff:*)", "Bash(cp:*)", "Bash(mkdir:*)", "Bash(jq:*)", "Bash(wc:*)",
+    "Bash(git:*)", "Bash(gh:*)", "Bash(uv run pytest:*)", "Bash(uv run pre-commit:*)",
+    "Bash(uv sync:*)", "Bash(rg:*)", "Bash(ls:*)", "Bash(cat:*)",
+    "Bash(head:*)", "Bash(tail:*)", "Bash(sed -n:*)", "Bash(date:*)",
+    "Bash(diff:*)", "Bash(mkdir:*)", "Bash(jq:*)", "Bash(wc:*)",
 ]
+# Where the guard rails live: hooks, settings, scripts, units, dotfiles.
+GUARD_RAILS = ["~/.claude/**", "~/.claude-work/**", "~/.local/bin/**", "~/.config/**",
+               "~/Documents/repos-mios/dotfiles/**", "~/Documents/repos-mios/dotfiles-personal/**"]
 DENIED = [
     "Bash(git push --force:*)", "Bash(git push -f:*)", "Bash(git push --force-with-lease:*)",
     "Bash(git reset --hard:*)", "Bash(git branch -D:*)", "Bash(git worktree remove:*)",
     "Bash(gh pr merge:*)", "Bash(gh pr close:*)", "Bash(gh issue create:*)",
-]
+] + [f"{tool}({path})" for path in GUARD_RAILS for tool in ("Edit", "Write")]
+GUARDS = ("claude-publish-guard", "claude-branch-check")
+TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
 
 HOW = """How to work:
 - Nobody can answer a question or approve a prompt, and a command that needs approval is refused. If a command is refused, do not try another way: record it as a decision and stop.
-- Run one simple command per Bash call: no pipes, `;`, `&&` or `cd`. Read files with the Read and Grep tools. `git`, `gh`, `uv run` and `rg` work.
+- Run one simple command per Bash call: no pipes, `;`, `&&` or `cd`. Read files with the Read and Grep tools. `git`, `gh`, `uv run pytest`, `uv run pre-commit`, `uv sync` and `rg` work.
 - Put scratch files (repro scripts, notes) under {drafts}/scratch/, never in the repository: you cannot delete files there."""
 
 RULES = HOW + """
@@ -160,6 +186,10 @@ Update only that tracker entry, with the track skill. Git cleanup is not yours: 
 """ + HOW + """
 
 End with one line of at most 120 characters that says what you did."""
+
+PUSH_NOTE = """
+
+The branch of this PR is in the repository of {head_owner}, not in Pablo's, so you cannot push it. Commit locally, do not push, and set NEXT: to the exact push command for Pablo, for example `git -C {worktree} push <remote> HEAD:<branch>`."""
 
 
 def open_entries(paths):
@@ -216,21 +246,42 @@ def ci_result(repo, sha):
     return "success" if states else "none"
 
 
+def pull(repo, number):
+    """State ("merged" once merged), draft, head sha, author and head
+    repository owner of a PR."""
+    state, merged, draft, sha, author, head_owner = gh(
+        f"repos/{repo}/pulls/{number}",
+        '[.state, .merged, .draft, .head.sha, .user.login, .head.repo.owner.login // ""]'
+        " | @tsv")[0].split("\t")
+    return {"state": "merged" if merged == "true" else state, "draft": draft == "true",
+            "sha": sha, "author": author, "head_owner": head_owner}
+
+
+def people(path, me, field):
+    """`field` of the reviews or comments at `path` by people other than me,
+    bots left out: (by the project's own people, by anyone else)."""
+    trusted, outside = [], []
+    for row in gh(path, f".[] | [.user.login, .user.type, .author_association, {field}] | @tsv"):
+        login, kind, association, value = row.split("\t")
+        if login != me and kind != "Bot" and not login.endswith("[bot]"):
+            (trusted if association in TRUSTED else outside).append(value)
+    return trusted, outside
+
+
 def fetch(repo, number, me):
-    state, merged, draft, sha = gh(f"repos/{repo}/pulls/{number}",
-                                   "[.state, .merged, .draft, .head.sha] | @tsv")[0].split("\t")
-    others = f'.[] | select(.user.login != "{me}")'
-    reviews = gh(f"repos/{repo}/pulls/{number}/reviews?per_page=100", f"{others} | .state")
-    comments = gh(f"repos/{repo}/issues/{number}/comments?per_page=100", f"{others} | .id")
-    return {
-        "state": "merged" if merged == "true" else state,
-        "draft": draft == "true",
-        "sha": sha,
-        "ci": ci_result(repo, sha),
-        "reviews": len(reviews),
-        "last_review": reviews[-1] if reviews else "",
-        "comments": len(comments),
-    }
+    pr = pull(repo, number)
+    reviews, outside_reviews = people(f"repos/{repo}/pulls/{number}/reviews?per_page=100",
+                                      me, ".state")
+    comments, outside_comments = people(f"repos/{repo}/issues/{number}/comments?per_page=100",
+                                        me, ".id")
+    return dict(
+        pr,
+        ci=ci_result(repo, pr["sha"]),
+        reviews=len(reviews),
+        last_review=reviews[-1] if reviews else "",
+        comments=len(comments),
+        outside=len(outside_reviews) + len(outside_comments),
+    )
 
 
 def changes(old, new):
@@ -242,10 +293,15 @@ def changes(old, new):
         out.append(("ready", "back to draft" if new["draft"] else "marked ready"))
     if new["ci"] != old["ci"] and new["ci"] in ("failure", "success"):
         out.append(("ci", f"CI {new['ci']}"))
-    if new["reviews"] > old["reviews"]:
-        out.append(("review", f"{new['reviews'] - old['reviews']} new review ({new['last_review']})"))
-    if new["comments"] > old["comments"]:
-        out.append(("comment", f"{new['comments'] - old['comments']} new comment(s)"))
+    if "outside" in old:  # an older seen.json counted bots and outsiders as reviewers
+        if new["reviews"] > old["reviews"]:
+            out.append(("review",
+                        f"{new['reviews'] - old['reviews']} new review ({new['last_review']})"))
+        if new["comments"] > old["comments"]:
+            out.append(("comment", f"{new['comments'] - old['comments']} new comment(s)"))
+        if new["outside"] > old["outside"]:
+            out.append(("outside", f"{new['outside'] - old['outside']} new comment(s) or "
+                                   "review(s) from outside the project"))
     return out
 
 
@@ -291,6 +347,20 @@ def sync_worktree(path):
     return ""
 
 
+def hooks_missing(config):
+    """The GUARDS that {config}/settings.json does not run before Bash."""
+    found = set()
+    try:
+        for group in json.load(open(os.path.join(config, "settings.json")))["hooks"]["PreToolUse"]:
+            matcher = group.get("matcher") or "*"
+            if matcher == "*" or re.fullmatch(matcher, "Bash"):
+                found |= {name for hook in group["hooks"] for name in GUARDS
+                          if name in hook.get("command", "")}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, re.error):
+        pass
+    return [name for name in GUARDS if name not in found]
+
+
 def notify(title, body, urgent=False):
     """Critical notifications stay on screen until dismissed (dunstrc)."""
     try:
@@ -300,10 +370,11 @@ def notify(title, body, urgent=False):
         pass
 
 
-def run_entry(entry, trigger, ticked=None, merged=False):
+def run_entry(entry, trigger, ticked=None, merged=False, pr=None, me=None):
     """Start one headless run for the entry; with `ticked`, apply those
     decisions instead of following the trigger; with `merged`, only update
-    the tracker after the merge. Returns (ok, message)."""
+    the tracker after the merge. `pr` (from fetch) and `me` come from the
+    poll; without them the PR is read from GitHub. Returns (ok, message)."""
     slug = entry["slug"]
     if not entry["branch"]:
         return False, "no :BRANCH: in the entry"
@@ -312,15 +383,29 @@ def run_entry(entry, trigger, ticked=None, merged=False):
         worktree = os.path.dirname(entry["org"])  # the tracker update needs no checkout
     if not worktree:
         return False, f"no worktree has {entry['branch']} checked out"
+    if not merged:
+        if pr is None:
+            try:
+                me = gh("user", ".login")[0]
+                pr = pull(entry["repo"], entry["number"])
+            except (RuntimeError, IndexError, ValueError, subprocess.SubprocessError) as e:
+                return False, f"cannot read the PR on GitHub: {e}"
+        if pr["author"] != me:
+            return False, f"the PR is by {pr['author']}, not by me"
     if org_unsaved(entry["org"]):
         return False, f"unsaved changes in {os.path.basename(entry['org'])}, save it"
+    config = f"{HOME}/.claude-work" if entry["org"].endswith("work.org") else f"{HOME}/.claude"
+    missing = hooks_missing(config)
+    if missing:
+        msg = f"{' and '.join(missing)} not a PreToolUse hook for Bash in {config}/settings.json"
+        notify(f"pr-shepherd: {slug}", f"run skipped: {msg}", urgent=True)
+        return False, msg
     os.makedirs(LOCKS, exist_ok=True)
     with open(os.path.join(LOCKS, f"{slug}.lock"), "w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return False, "another run holds the lock"
-        config = f"{HOME}/.claude-work" if entry["org"].endswith("work.org") else f"{HOME}/.claude"
         note = None if merged else sync_worktree(worktree)
         if note:
             trigger = f"{trigger}. {note}"
@@ -334,13 +419,16 @@ def run_entry(entry, trigger, ticked=None, merged=False):
         else:
             prompt = PROMPT.format(trigger=trigger, repo=entry["repo"], number=entry["number"],
                                    config=config, slug=slug, worktree=worktree, drafts=DRAFTS)
+        if not merged and pr["head_owner"] != me:
+            prompt += PUSH_NOTE.format(head_owner=pr["head_owner"] or "nobody", worktree=worktree)
         dirs = sorted({os.path.dirname(p) for p in ORG_FILES} | {config, DRAFTS})
         cmd = [CLAUDE, "-p", "--name", slug, "--permission-mode", "dontAsk",
                "--max-budget-usd", BUDGET, "--output-format", "json",
                "--add-dir", *dirs, "--allowedTools", *ALLOWED,
                "--disallowedTools", *DENIED, "--", prompt]
         try:
-            r = subprocess.run(cmd, cwd=worktree, env=dict(os.environ, CLAUDE_CONFIG_DIR=config),
+            r = subprocess.run(cmd, cwd=worktree,
+                               env=dict(os.environ, CLAUDE_CONFIG_DIR=config, PR_SHEPHERD_RUN="1"),
                                capture_output=True, text=True, timeout=TIMEOUT)
         except subprocess.TimeoutExpired:
             notify(f"pr-shepherd: {slug}", "run timed out")
@@ -445,6 +533,13 @@ def main(argv):
             continue
         old = seen.get(key)
         found = changes(old, new) if old is not None else []
+        outside = [text for kind, text in found if kind == "outside"]
+        found = [(kind, text) for kind, text in found if kind != "outside"]
+        if outside:
+            # Not the project's own people: tell me, never run.
+            notify(f"pr-shepherd: {slug}", ", ".join(outside))
+            print(f"notified {slug} ({', '.join(outside)}): never starts a run")
+            n_changed += not found
         if new["state"] == "merged" and merge_due(entry, old):
             n_changed += bool(found)
             if n_runs >= MAX_RUNS:
@@ -466,13 +561,19 @@ def main(argv):
                 command = "pr-cleanup" if entry["branch"] else "resume-entry"
                 notify(f"pr-shepherd: {slug}", f"{trigger}, run /{command} {slug}")
                 print(f"notified {slug} ({trigger}): run /{command} {slug}")
-            elif not entry["branch"]:
+            elif not entry["branch"] or new["author"] != me:
                 # A PR I review, not mine: nothing for a run to change, so tell me.
                 notify(f"pr-shepherd: {slug}", trigger)
-                print(f"notified {slug} ({trigger}): no :BRANCH:, review entry")
+                why = ("no :BRANCH:, review entry" if not entry["branch"]
+                       else f"PR by {new['author']}, not mine")
+                print(f"notified {slug} ({trigger}): {why}")
+            elif ACT & {kind for kind, _ in found} and entry["open_items"]:
+                # Nothing is pushed or posted while a decide: line is open.
+                notify(f"pr-shepherd: {slug}", f"{trigger}, waiting on your decide line")
+                print(f"notified {slug} ({trigger}): waiting on your decide line")
             elif ACT & {kind for kind, _ in found} and n_runs < MAX_RUNS:
                 n_runs += 1
-                ok, msg = run_entry(entry, trigger)
+                ok, msg = run_entry(entry, trigger, pr=new, me=me)
                 print(f"{'ran' if ok else 'run failed'} {slug} ({trigger}): {msg}")
                 if not ok:
                     continue  # keep the old state so the next poll tries again

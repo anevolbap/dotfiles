@@ -312,3 +312,148 @@ def test_rerequest_from_past_reviewer_passes(own, gh_env):
 def test_request_from_new_reviewer_asks(own, gh_env):
     cmd = f"gh api -X POST {REVIEWERS} -f 'reviewers[]=maintainer' -f 'reviewers[]=newcomer'"
     assert verdict(run_hook(cmd, own, gh_env)) == "ask"
+
+
+# Unattended pr-shepherd runs
+
+
+def run_env(**extra):
+    return dict(os.environ, PR_SHEPHERD_RUN="1", **extra)
+
+
+def test_ask_becomes_a_block_in_a_shepherd_run(oss, gh_env):
+    result = run_hook("gh pr create --draft --fill", oss, run_env())
+    assert verdict(result) == "block"
+    assert "outside my repositories" in result.stderr
+    assert verdict(run_hook("git push upstream 'unterminated", oss, run_env())) == "block"
+    assert verdict(run_hook("gh pr ready 7", oss, dict(gh_env, PR_SHEPHERD_RUN="1"))) == "pass"
+
+
+# Deny by default
+
+UP = "repos/example-org/GadgetPy"
+
+
+@pytest.mark.parametrize("cmd", [
+    f"gh api -XPUT {UP}/pulls/1/merge",
+    f"gh api -X=PUT {UP}/pulls/1/merge",
+    f"gh api {UP}/issues -ftitle=x",
+    f"gh api {UP}/issues -Ftitle=x",
+    f"gh api {UP}/issues --field=title=x",
+    f"gh api {UP}/issues --raw-field=title=x",
+    f"gh api {UP}/issues --input=issue.json",
+    f"gh api -H repos/anevolbap/mobel/issues {UP}/issues -f title=x",
+    f"gh api --header repos/anevolbap/mobel/issues {UP}/issues -f title=x",
+    "gh api --frobnicate repos/anevolbap/mobel/issues",
+    f"gh api {UP}/pulls/1/merge repos/anevolbap/mobel/issues",
+    "gh api -X PUT repos/anevolbap/mobel/../../example-org/GadgetPy/pulls/1/merge",
+    "gh api graphql -F query=@q.graphql",
+    "gh api graphql --input query.json",
+])
+def test_api_flags_in_any_form_are_read(own, cmd):
+    assert verdict(run_hook(cmd, own)) == "ask", cmd
+
+
+@pytest.mark.parametrize("cmd, expected", [
+    (f"gh api --method=PUT {UP}/pulls/1/merge", "ask"),
+    (f"gh api -q .title {UP}/pulls/1", "pass"),
+    (f"gh api --jq=.title --paginate {UP}/pulls/1", "pass"),
+    ("gh api -XPATCH repos/anevolbap/mobel/issues/1 -fstate=closed", "pass"),
+])
+def test_api_reads_and_own_writes(own, cmd, expected):
+    assert verdict(run_hook(cmd, own)) == expected, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "uv run gh pr merge 1 -R example-org/GadgetPy",
+    "env GH_TOKEN=x gh pr merge 1 -R example-org/GadgetPy",
+    "echo 1 | xargs gh pr merge",
+    "sh -c 'gh pr merge 1 -R example-org/GadgetPy'",
+    "bash -c 'git push upstream feat'",
+    "python3 -c 'import os; os.system(\"gh pr merge 1\")'",
+    "awk 'BEGIN { system(\"gh pr merge 1\") }'",
+    "find . -name x -exec git push upstream feat ;",
+    "timeout 60 git push upstream feat",
+    "echo $(gh pr merge 1 -R example-org/GadgetPy)",
+    'echo "$(gh pr merge 1 -R example-org/GadgetPy)"',
+    "echo `gh pr merge 1 -R example-org/GadgetPy`",
+    "/usr/bin/gh pr merge 1 -R example-org/GadgetPy",
+    "(gh pr merge 1 -R example-org/GadgetPy)",
+    "echo hi\ngh pr merge 1 -R example-org/GadgetPy",
+    "cd /tmp\ngh pr merge 1 -R example-org/GadgetPy",
+    "echo 'gh pr merge 1' | sh",
+    "rg --pre 'gh pr merge 1' x",
+])
+def test_git_or_gh_inside_another_command_asks(own, cmd):
+    assert verdict(run_hook(cmd, own)) == "ask", cmd
+    assert verdict(run_hook(cmd, own, run_env())) == "block", cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "git commit -m 'fix: read gh api flags'",
+    "git commit -m \"$(cat <<'EOF'\nfix: read gh api flags\n\nAnd git -c too.\nEOF\n)\"",
+    "rg -n 'gh api' local",
+    "grep -rn 'git push' local",
+    "uv run pytest tests/test_gh_x.py -q",
+    "ls .github",
+    "git -C /tmp/x log --oneline -3",
+])
+def test_mentions_of_git_or_gh_in_text_pass(own, cmd):
+    assert verdict(run_hook(cmd, own)) == "pass", cmd
+
+
+def test_reply_that_mentions_git_passes(own, gh_env):
+    cmd = f"gh api {CONVERSATION} -f body='Done: git push now skips hooks.'"
+    assert verdict(run_hook(cmd, own, gh_env)) == "pass"
+
+
+@pytest.mark.parametrize("cmd", [
+    "git -c alias.p='!gh pr merge 1' p",
+    "git -c remote.origin.pushurl=https://github.com/example-org/GadgetPy.git push origin feat",
+    "git -c url.https://github.com/example-org/.pushInsteadOf=https://github.com/anevolbap/ push origin feat",
+    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.pushurl GIT_CONFIG_VALUE_0=x git push origin feat",
+    "git push --delete origin feat",
+    "git push origin --delete feat",
+    "git push --del origin feat",
+    "git push -d origin feat",
+    "git push origin :feat",
+    "git push origin +feat",
+    "git push origin +feat:feat",
+    "git push --mirror origin",
+    "git push --force origin feat",
+    "git push --force-with-lease origin feat",
+    "git push --force-if-includes origin feat",
+    "git push -f origin feat",
+    "git push -uf origin feat",
+    "git push --prune origin",
+    "git push --receive-pack='gh pr merge 1' origin feat",
+])
+def test_risky_git_asks_even_in_my_repo(oss, cmd):
+    assert verdict(run_hook(cmd, oss)) == "ask", cmd
+    assert verdict(run_hook(cmd, oss, run_env())) == "block", cmd
+
+
+def test_git_alias_asks(own):
+    git(own, "config", "alias.p", "!gh pr merge 1 -R example-org/GadgetPy")
+    assert verdict(run_hook("git p", own)) == "ask"
+
+
+def test_push_after_other_options_is_found(oss):
+    assert verdict(run_hook(f"git --git-dir {oss}/.git push upstream feat", oss.parent)) == "block"
+    assert verdict(run_hook("git -C . --no-pager push upstream feat", oss)) == "block"
+
+
+@pytest.mark.parametrize("cmd", [
+    "gh pr -R example-org/GadgetPy merge 1",
+    "gh pr --repo example-org/GadgetPy merge 1",
+    "gh pr merge 1 -Rexample-org/GadgetPy",
+    "gh pr merge 1 -R=example-org/GadgetPy",
+    "gh m 1",
+])
+def test_gh_repo_flag_in_any_place_and_aliases_ask(own, cmd):
+    assert verdict(run_hook(cmd, own)) == "ask", cmd
+
+
+def test_a_block_wins_over_an_earlier_ask(oss):
+    cmd = "gh pr comment 1 -R example-org/GadgetPy --body x; git push upstream feat"
+    assert verdict(run_hook(cmd, oss)) == "block"

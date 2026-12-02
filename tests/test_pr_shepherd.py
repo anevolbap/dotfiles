@@ -61,7 +61,8 @@ import json, os, sys
 d = os.environ["FAKE_GH_DIR"]
 with open(os.path.join(d, "claude-calls.jsonl"), "a") as f:
     f.write(json.dumps({"args": sys.argv[1:], "cwd": os.getcwd(),
-                        "config": os.environ.get("CLAUDE_CONFIG_DIR")}) + "\n")
+                        "config": os.environ.get("CLAUDE_CONFIG_DIR"),
+                        "run": os.environ.get("PR_SHEPHERD_RUN")}) + "\n")
 if os.environ.get("FAKE_CLAUDE_FAIL"):
     print(json.dumps({"result": "budget exceeded", "is_error": True}))
     sys.exit(1)
@@ -69,9 +70,21 @@ print(json.dumps({"result": "working\nfixed 2 points, 1 decision recorded",
                   "total_cost_usd": 0.42, "is_error": False}))
 """
 
+# Both guard hooks, the way ~/.claude/settings.json registers them.
+SETTINGS = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+    {"type": "command", "command": "$HOME/.local/bin/claude-branch-check"},
+    {"type": "command", "command": "$HOME/.local/bin/claude-publish-guard"}]}]}}
+
 FAKE_EMACSCLIENT = """#!/bin/sh
 if [ -n "$FAKE_UNSAVED" ]; then echo '"yes"'; else echo '"no"'; fi
 """
+
+
+def person(login, association="MEMBER", kind=None):
+    """User fields of a review or comment; a login ending in [bot] is a bot."""
+    return {"user": {"login": login,
+                     "type": kind or ("Bot" if login.endswith("[bot]") else "User")},
+            "author_association": association}
 
 
 def git(*args):
@@ -99,6 +112,9 @@ class Env:
         self.worktree = tmp_path / "clones" / "widget-kit" / ".claude" / "worktrees" / "dup"
         git("-C", str(clone), "worktree", "add", "-q", "-b", "feat/dup-dates", str(self.worktree))
         self.home = tmp_path / "home"
+        for config in (".claude", ".claude-work"):
+            (self.home / config).mkdir(parents=True)
+            (self.home / config / "settings.json").write_text(json.dumps(SETTINGS))
         self.env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", HOME=str(self.home),
                         FAKE_GH_DIR=str(tmp_path), PR_SHEPHERD_ORG_FILES=str(self.org),
                         PR_SHEPHERD_STATE=str(self.state),
@@ -113,20 +129,24 @@ class Env:
         return [json.loads(line) for line in path.read_text().splitlines()]
 
     def set_pr(self, state="open", merged=False, draft=True, sha="abc", checks=(),
-               statuses=(), reviews=(), comments=()):
+               statuses=(), reviews=(), comments=(), author="me", head_owner="me"):
+        """reviews: (login, state[, association[, type]]); comments: login or
+        (login[, association[, type]])."""
         p = f"repos/{REPO}"
         self.api.update({
             "user": {"login": "me"},
             f"{p}/pulls/7": {"state": state, "merged": merged, "draft": draft,
-                             "head": {"sha": sha}},
+                             "user": {"login": author},
+                             "head": {"sha": sha, "repo": {"owner": {"login": head_owner}}}},
             f"{p}/commits/{sha}/check-runs?per_page=100": {"check_runs": [
                 {"name": n, "status": s, "conclusion": c} for n, s, c in checks]},
             f"{p}/commits/{sha}/status": {"statuses": [
                 {"context": n, "state": s} for n, s in statuses]},
             f"{p}/pulls/7/reviews?per_page=100": [
-                {"user": {"login": u}, "state": s} for u, s in reviews],
+                dict(person(u, *rest), state=s) for u, s, *rest in reviews],
             f"{p}/issues/7/comments?per_page=100": [
-                {"user": {"login": u}, "id": i} for i, u in enumerate(comments)],
+                dict(person(*(c if isinstance(c, tuple) else (c,))), id=i)
+                for i, c in enumerate(comments)],
         })
 
     def run(self, *args, expect=0):
@@ -526,3 +546,150 @@ def test_merge_run_works_without_the_worktree(env):
     env.set_pr(state="closed", merged=True)
     assert "ran reject-duplicate-dates (merged)" in env.run()
     assert env.calls()[0]["cwd"] == str(env.org.parent)
+
+
+# Who can start a run
+
+
+def test_bot_reviews_and_comments_do_not_trigger(env):
+    env.env["PR_SHEPHERD_ACT"] = "review,comment"
+    env.run()
+    env.set_pr(reviews=[("codecov[bot]", "COMMENTED", "NONE"),
+                        ("ci-helper", "COMMENTED", "MEMBER", "Bot")],
+               comments=["github-actions[bot]"])
+    out = env.run()
+    assert would_run(out) == [] and "0 changed" in out
+    assert env.calls() == [] and notifications(env) == []
+
+
+def test_comment_or_review_from_outside_the_project_only_notifies(env):
+    env.env["PR_SHEPHERD_ACT"] = "review,comment"
+    env.run()
+    env.set_pr(reviews=[("drive-by", "CHANGES_REQUESTED", "CONTRIBUTOR")],
+               comments=[("stranger", "NONE")])
+    out = env.run()
+    assert "never starts a run" in out
+    assert env.calls() == []
+    [line] = notifications(env)
+    assert line == ("pr-shepherd: reject-duplicate-dates "
+                    "2 new comment(s) or review(s) from outside the project")
+    env.run()
+    assert len(notifications(env)) == 1
+
+
+def test_owner_and_collaborator_start_a_run(env):
+    env.env["PR_SHEPHERD_ACT"] = "review,comment"
+    env.run()
+    env.set_pr(reviews=[("lead", "APPROVED", "OWNER")], comments=[("helper", "COLLABORATOR")])
+    assert "ran reject-duplicate-dates (1 new review (APPROVED), 1 new comment(s))" in env.run()
+
+
+def test_people_counts_from_an_older_state_are_recorded_again(env):
+    env.env["PR_SHEPHERD_ACT"] = "ci,comment"
+    env.state.parent.mkdir(parents=True)
+    env.state.write_text(json.dumps({f"{REPO}#7": {
+        "state": "open", "draft": True, "sha": "abc", "ci": "none", "reviews": 0,
+        "last_review": "", "comments": 0}}))
+    env.set_pr(checks=[("test", "completed", "failure")], comments=["maintainer"])
+    assert "ran reject-duplicate-dates (CI failure): " in env.run()
+
+
+def test_pr_by_someone_else_only_notifies_even_with_a_branch(env):
+    env.env["PR_SHEPHERD_ACT"] = "comment"
+    env.set_pr(author="someone", head_owner="someone")
+    env.run()
+    env.set_pr(author="someone", head_owner="someone", comments=["maintainer"])
+    assert "notified reject-duplicate-dates (1 new comment(s)): PR by someone" in env.run()
+    assert env.calls() == []
+    [line] = notifications(env)
+    assert line == "pr-shepherd: reject-duplicate-dates 1 new comment(s)"
+
+
+def test_merge_of_someone_elses_pr_still_updates_the_tracker(env):
+    env.env["PR_SHEPHERD_ACT"] = "state"
+    env.set_pr(author="someone", head_owner="someone")
+    env.run()
+    env.set_pr(author="someone", head_owner="someone", state="closed", merged=True)
+    assert "ran reject-duplicate-dates (merged)" in env.run()
+
+
+def test_decisions_skip_a_pr_by_someone_else(env):
+    env.set_pr(author="someone", head_owner="someone")
+    tick(env, "- [X] decide: rename x (recommended: keep)")
+    assert "the PR is by someone, not by me" in env.run("--decisions")
+    assert env.calls() == []
+
+
+def test_run_on_a_branch_in_upstream_is_told_not_to_push(env):
+    env.env["PR_SHEPHERD_ACT"] = "comment"
+    env.set_pr(head_owner="example-org")
+    env.run()
+    env.set_pr(head_owner="example-org", comments=["maintainer"])
+    env.run()
+    env.run("--run-one", "reject-duplicate-dates")
+    tick(env, "- [X] decide: rename x (recommended: keep)")
+    env.run("--decisions")
+    assert len(env.calls()) == 3
+    for call in env.calls():
+        assert "so you cannot push it" in call["args"][-1]
+        assert "NEXT: to the exact push command" in call["args"][-1]
+    env.set_pr()
+    env.run("--run-one", "reject-duplicate-dates")
+    assert "cannot push" not in env.calls()[-1]["args"][-1]
+
+
+# Containment
+
+
+def test_runs_get_a_narrow_allowlist_and_cannot_edit_guard_rails(env):
+    env.run("--run-one", "reject-duplicate-dates")
+    args = env.calls()[0]["args"]
+    allowed = args[args.index("--allowedTools") + 1:args.index("--disallowedTools")]
+    denied = args[args.index("--disallowedTools") + 1:args.index("--")]
+    assert {"Bash(uv run pytest:*)", "Bash(uv run pre-commit:*)", "Bash(uv sync:*)"} <= set(allowed)
+    assert not {"Bash(uv:*)", "Bash(awk:*)", "Bash(cp:*)"} & set(allowed)
+    for path in ("~/.claude/**", "~/.claude-work/**", "~/.local/bin/**", "~/.config/**",
+                 "~/Documents/repos-mios/dotfiles/**",
+                 "~/Documents/repos-mios/dotfiles-personal/**"):
+        assert f"Edit({path})" in denied and f"Write({path})" in denied, path
+    assert "`uv run pytest`, `uv run pre-commit`" in args[-1]
+
+
+@pytest.mark.parametrize("hooks", [
+    None,
+    [{"matcher": "Bash", "hooks": [
+        {"type": "command", "command": "$HOME/.local/bin/claude-branch-check"}]}],
+    [{"matcher": "Edit", "hooks": [
+        {"type": "command", "command": "$HOME/.local/bin/claude-branch-check"},
+        {"type": "command", "command": "$HOME/.local/bin/claude-publish-guard"}]}],
+])
+def test_run_needs_both_guard_hooks(env, hooks):
+    settings = env.home / ".claude" / "settings.json"
+    if hooks is None:
+        settings.unlink()
+    else:
+        settings.write_text(json.dumps({"hooks": {"PreToolUse": hooks}}))
+    out = env.run("--run-one", "reject-duplicate-dates", expect=1)
+    assert "claude-publish-guard" in out
+    assert env.calls() == []
+    [line] = notifications(env)
+    assert line.startswith("-u critical pr-shepherd: reject-duplicate-dates")
+
+
+def test_runs_tell_the_guard_they_are_unattended(env):
+    env.run("--run-one", "reject-duplicate-dates")
+    assert env.calls()[0]["run"] == "1"
+
+
+def test_open_decide_line_holds_poll_runs(env):
+    env.env["PR_SHEPHERD_ACT"] = "review"
+    tick(env, "- [ ] approve: reply to the review (draft in x.md)")
+    env.run()
+    env.set_pr(reviews=[("maintainer", "CHANGES_REQUESTED")])
+    assert "waiting on your decide line" in env.run()
+    assert env.calls() == []
+    [line] = notifications(env)
+    assert line == ("pr-shepherd: reject-duplicate-dates 1 new review (CHANGES_REQUESTED), "
+                    "waiting on your decide line")
+    env.run()
+    assert len(notifications(env)) == 1 and env.calls() == []
