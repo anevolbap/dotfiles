@@ -8,9 +8,11 @@ config dir, a fake `emacsclient` and a no-op `notify-send`. The worktree is a
 real git worktree in a throwaway clone found through WT_GC_GLOBS.
 """
 
+import fcntl
 import json
 import os
 import subprocess
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -57,12 +59,16 @@ NEXT: x
 
 
 FAKE_CLAUDE = r"""#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 d = os.environ["FAKE_GH_DIR"]
+state = os.environ["PR_SHEPHERD_STATE"]
 with open(os.path.join(d, "claude-calls.jsonl"), "a") as f:
     f.write(json.dumps({"args": sys.argv[1:], "cwd": os.getcwd(),
                         "config": os.environ.get("CLAUDE_CONFIG_DIR"),
-                        "run": os.environ.get("PR_SHEPHERD_RUN")}) + "\n")
+                        "run": os.environ.get("PR_SHEPHERD_RUN"),
+                        "seen": json.load(open(state)) if os.path.exists(state) else None})
+            + "\n")
+time.sleep(float(os.environ.get("FAKE_CLAUDE_SLEEP", "0")))
 if os.environ.get("FAKE_CLAUDE_FAIL"):
     print(json.dumps({"result": "budget exceeded", "is_error": True}))
     sys.exit(1)
@@ -74,6 +80,15 @@ print(json.dumps({"result": "working\nfixed 2 points, 1 decision recorded",
 SETTINGS = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
     {"type": "command", "command": "$HOME/.local/bin/claude-branch-check"},
     {"type": "command", "command": "$HOME/.local/bin/claude-publish-guard"}]}]}}
+
+ENTRY = """** {keyword} [[https://github.com/{repo}/pull/{number}][PR #{number}]] - {slug}
+:PROPERTIES:
+:SLUG: {slug}
+:PR: https://github.com/{repo}/pull/{number}
+:BRANCH: {branch}
+:END:
+NEXT: wait for review.
+"""
 
 FAKE_EMACSCLIENT = """#!/bin/sh
 if [ -n "$FAKE_UNSAVED" ]; then echo '"yes"'; else echo '"no"'; fi
@@ -106,7 +121,7 @@ class Env:
                            ("notify-send", f'#!/bin/sh\necho "$*" >> {tmp_path}/notify.log\n')):
             (bin_dir / name).write_text(text)
             (bin_dir / name).chmod(0o755)
-        clone = tmp_path / "clones" / "widget-kit"
+        self.clone = clone = tmp_path / "clones" / "widget-kit"
         git("init", "-q", "-b", "main", str(clone))
         git("-C", str(clone), "commit", "-q", "--allow-empty", "-m", "init")
         self.worktree = tmp_path / "clones" / "widget-kit" / ".claude" / "worktrees" / "dup"
@@ -128,23 +143,32 @@ class Env:
             return []
         return [json.loads(line) for line in path.read_text().splitlines()]
 
-    def set_pr(self, state="open", merged=False, draft=True, sha="abc", checks=(),
+    def add_entry(self, number, slug, keyword="ONGOING", worktree=True):
+        """Another entry, for PR `number`, with branch feat/<slug> checked out."""
+        self.org.write_text(self.org.read_text() + ENTRY.format(
+            keyword=keyword, repo=REPO, number=number, slug=slug, branch=f"feat/{slug}"))
+        if worktree:
+            git("-C", str(self.clone), "worktree", "add", "-q", "-b", f"feat/{slug}",
+                str(self.clone / ".claude" / "worktrees" / slug))
+        self.set_pr(number, sha=f"sha{number}")
+
+    def set_pr(self, number=7, state="open", merged=False, draft=True, sha="abc", checks=(),
                statuses=(), reviews=(), comments=(), author="me", head_owner="me"):
         """reviews: (login, state[, association[, type]]); comments: login or
         (login[, association[, type]])."""
         p = f"repos/{REPO}"
         self.api.update({
             "user": {"login": "me"},
-            f"{p}/pulls/7": {"state": state, "merged": merged, "draft": draft,
+            f"{p}/pulls/{number}": {"state": state, "merged": merged, "draft": draft,
                              "user": {"login": author},
                              "head": {"sha": sha, "repo": {"owner": {"login": head_owner}}}},
             f"{p}/commits/{sha}/check-runs?per_page=100": {"check_runs": [
                 {"name": n, "status": s, "conclusion": c} for n, s, c in checks]},
             f"{p}/commits/{sha}/status": {"statuses": [
                 {"context": n, "state": s} for n, s in statuses]},
-            f"{p}/pulls/7/reviews?per_page=100": [
+            f"{p}/pulls/{number}/reviews?per_page=100": [
                 dict(person(u, *rest), state=s) for u, s, *rest in reviews],
-            f"{p}/issues/7/comments?per_page=100": [
+            f"{p}/issues/{number}/comments?per_page=100": [
                 dict(person(*(c if isinstance(c, tuple) else (c,))), id=i)
                 for i, c in enumerate(comments)],
         })
@@ -369,9 +393,6 @@ def test_run_fast_forwards_a_clean_worktree(env):
                           capture_output=True, text=True).stdout.strip()
     assert head == "merge main"
     assert "not synced" not in env.calls()[0]["args"][-1]
-    (env.worktree / "wip.txt").write_text("x")
-    env.run("--run-one", "reject-duplicate-dates")
-    assert "uncommitted changes and was not synced" in env.calls()[1]["args"][-1]
 
 
 # Ticked decisions
@@ -693,3 +714,185 @@ def test_open_decide_line_holds_poll_runs(env):
                     "waiting on your decide line")
     env.run()
     assert len(notifications(env)) == 1 and env.calls() == []
+
+
+# Poll loop and tracker
+
+
+def test_merge_prompt_keeps_the_entry_open_when_work_is_left(env):
+    env.env["PR_SHEPHERD_ACT"] = "state"
+    env.run()
+    env.set_pr(state="closed", merged=True)
+    env.run()
+    prompt = env.calls()[0]["args"][-1]
+    assert "set the heading keyword to MERGED" in prompt
+    assert "keep the heading keyword" in prompt
+    assert "`PR #7 merged [<mergedAt date>], <what is left>`" in prompt
+    assert "Never add a decide: line about the keyword." in prompt
+
+
+def test_skipped_run_does_not_use_a_slot(env):
+    env.env["PR_SHEPHERD_ACT"] = "comment"
+    git("-C", str(env.worktree), "worktree", "remove", str(env.worktree))
+    for n in (10, 11, 12):
+        env.add_entry(n, f"pr-{n}")
+    env.run()
+    for n in (7, 10, 11, 12):
+        env.set_pr(n, sha="abc" if n == 7 else f"sha{n}", comments=["maintainer"])
+    out = env.run()
+    assert "no worktree has feat/dup-dates" in out and "3 runs" in out
+    assert len(env.calls()) == 3
+
+
+def test_change_over_the_run_cap_waits_for_the_next_poll(env):
+    env.env["PR_SHEPHERD_ACT"] = "comment"
+    for n in (10, 11, 12):
+        env.add_entry(n, f"pr-{n}")
+    env.run()
+    for n in (7, 10, 11, 12):
+        env.set_pr(n, sha="abc" if n == 7 else f"sha{n}", comments=["maintainer"])
+    assert "3 runs" in env.run()
+    assert "ran pr-12 (1 new comment(s))" in env.run()
+    assert len(env.calls()) == 4
+
+
+def test_skip_keeps_the_change_and_notifies_once_per_reason(env):
+    env.env.update(PR_SHEPHERD_ACT="review", FAKE_UNSAVED="1")
+    env.run()
+    env.set_pr(reviews=[("maintainer", "CHANGES_REQUESTED")])
+    assert "unsaved changes in projects.org" in env.run()
+    env.run()
+    [line] = notifications(env)
+    assert line == ("pr-shepherd: reject-duplicate-dates "
+                    "run skipped: unsaved changes in projects.org, save it")
+    del env.env["FAKE_UNSAVED"]
+    (env.worktree / "wip.txt").write_text("x")
+    env.run()
+    env.run()
+    assert len(notifications(env)) == 2
+    (env.worktree / "wip.txt").unlink()
+    assert "ran reject-duplicate-dates" in env.run()
+    assert len(env.calls()) == 1
+
+
+def test_gives_up_after_two_failed_runs_for_the_same_change(env):
+    env.env.update(PR_SHEPHERD_ACT="review", FAKE_CLAUDE_FAIL="1")
+    env.run()
+    env.set_pr(reviews=[("maintainer", "CHANGES_REQUESTED")])
+    env.run()
+    env.run()
+    env.run()
+    assert len(env.calls()) == 2
+    assert [line for line in notifications(env) if "gave up" in line] == [
+        "-u critical pr-shepherd: reject-duplicate-dates gave up after 2 tries: "
+        "1 new review (CHANGES_REQUESTED)"]
+
+
+def test_state_is_saved_before_each_run(env):
+    env.env["PR_SHEPHERD_ACT"] = "comment"
+    env.add_entry(10, "pr-10")
+    env.run()
+    env.set_pr(draft=False)
+    env.set_pr(10, sha="sha10", comments=["maintainer"])
+    env.run()
+    [call] = env.calls()
+    assert call["seen"][f"{REPO}#7"]["draft"] is False
+
+
+def test_ci_success_after_success_does_not_trigger(env):
+    env.set_pr(checks=[("test", "completed", "success")])
+    env.run()
+    env.set_pr(sha="def", checks=[("test", "in_progress", None)])
+    env.run()
+    env.set_pr(sha="def", checks=[("test", "completed", "success")])
+    assert would_run(env.run()) == []
+
+
+def test_paused_entry_only_notifies(env):
+    env.env["PR_SHEPHERD_ACT"] = "review,state"
+    env.org.write_text(env.org.read_text().replace("** ONGOING [[", "** PAUSED [[", 1))
+    env.run()
+    env.set_pr(reviews=[("maintainer", "CHANGES_REQUESTED")])
+    assert "notified reject-duplicate-dates (1 new review (CHANGES_REQUESTED)): PAUSED" in env.run()
+    env.set_pr(reviews=[("maintainer", "CHANGES_REQUESTED")], state="closed", merged=True)
+    assert "run /pr-cleanup reject-duplicate-dates" in env.run()
+    assert env.calls() == []
+
+
+def test_daily_cost_cap_holds_runs_and_warns_once(env):
+    env.env.update(PR_SHEPHERD_ACT="review,comment", PR_SHEPHERD_DAILY_USD="0.4")
+    env.run()
+    env.set_pr(reviews=[("maintainer", "CHANGES_REQUESTED")])
+    assert "ran reject-duplicate-dates" in env.run()
+    cost = json.loads((env.state.parent / "cost.json").read_text())
+    assert cost["usd"] == {date.today().isoformat(): 0.42}
+    env.set_pr(reviews=[("maintainer", "CHANGES_REQUESTED")], comments=["maintainer"])
+    assert "daily cost cap" in env.run()
+    env.run()
+    assert len(env.calls()) == 1
+    capped = [line for line in notifications(env) if "cost cap" in line]
+    assert len(capped) == 1 and capped[0].startswith("-u critical pr-shepherd")
+    env.env["PR_SHEPHERD_DAILY_USD"] = "1"
+    assert "ran reject-duplicate-dates (1 new comment(s))" in env.run()
+
+
+def test_dirty_worktree_skips_the_run(env):
+    (env.worktree / "wip.txt").write_text("x")
+    assert "uncommitted changes" in env.run("--run-one", "reject-duplicate-dates", expect=1)
+    assert env.calls() == []
+
+
+def test_process_in_the_worktree_skips_the_run(env):
+    sleeper = subprocess.Popen(["sleep", "30"], cwd=env.worktree)
+    try:
+        out = env.run("--run-one", "reject-duplicate-dates", expect=1)
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+    assert "a process (sleep) runs in the worktree" in out
+    assert env.calls() == []
+
+
+def test_timeout_is_critical(env):
+    env.env.update(PR_SHEPHERD_TIMEOUT="1", FAKE_CLAUDE_SLEEP="3")
+    assert "timed out" in env.run("--run-one", "reject-duplicate-dates", expect=1)
+    [line] = notifications(env)
+    assert line.startswith("-u critical pr-shepherd: reject-duplicate-dates run timed out")
+
+
+def test_decision_skips_notify_once_per_reason(env):
+    tick(env, "- [X] decide: rename x (recommended: keep)")
+    env.env["FAKE_UNSAVED"] = "1"
+    env.run("--decisions")
+    env.run("--decisions")
+    [line] = notifications(env)
+    assert line == ("pr-shepherd: reject-duplicate-dates "
+                    "run skipped: unsaved changes in projects.org, save it")
+    del env.env["FAKE_UNSAVED"]
+    locks = env.state.parent / "locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    with open(locks / "reject-duplicate-dates.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert "another run holds the lock" in env.run("--decisions")
+    assert len(notifications(env)) == 2
+    assert env.calls() == []
+
+
+def test_decision_without_worktree_notifies_once(env):
+    env.env["WT_GC_GLOBS"] = str(env.dir / "nowhere")
+    tick(env, "- [X] decide: rename x (recommended: keep)")
+    env.run("--decisions")
+    env.run("--decisions")
+    [line] = notifications(env)
+    assert "run skipped: no worktree has feat/dup-dates" in line
+
+
+def test_poll_retries_a_skipped_decision_once(env):
+    tick(env, "- [X] decide: rename x (recommended: keep)")
+    env.env["FAKE_UNSAVED"] = "1"
+    env.run("--decisions")
+    del env.env["FAKE_UNSAVED"]
+    assert "decided reject-duplicate-dates" in env.run()
+    env.run()
+    env.run("--decisions")
+    assert len(env.calls()) == 1

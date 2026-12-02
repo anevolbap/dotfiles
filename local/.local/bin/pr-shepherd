@@ -15,8 +15,10 @@ project's OWNER, MEMBER or COLLABORATOR, and anyone else (outside). It
 compares them with the last run, kept in ~/.local/state/pr-shepherd/seen.json.
 
 What counts as a change, by kind: state (merged, closed, reopened), ready
-(draft flipped), ci (turned failure or success), review, comment, outside.
-CI going to pending is stored but not reported. Codecov checks are ignored,
+(draft flipped), ci (turned failure, or success after a failure), review,
+comment, outside. CI going to pending is stored but not reported; CI success
+counts only when the last CI result before it (pending left out) was a
+failure. Codecov checks are ignored,
 since they report failure before the run ends. A review or comment from
 outside the project only sends a notification and never starts a run. The
 first time a PR is seen only records it; so are review and comment counts in
@@ -26,13 +28,13 @@ not fetched again. PRs are fetched in parallel.
 
 Merges and closes:
 - my PR merged, with "state" in PR_SHEPHERD_ACT: a headless run that only
-  updates the tracker entry (MERGED, :STATUS:, Done: line, follow-up issues).
-  It touches no git state: wt-gc removes the worktree and branch
-  WT_GC_MERGED_DAYS days (default 7) after the merge. A merged PR whose
-  update has not run yet (seen before "state" was in ACT) gets it on the
-  next poll;
-- my PR merged without "state" in ACT, or a merged review entry (no
-  :BRANCH:): a notification naming the command to run;
+  updates the tracker entry (:STATUS:, Done: line, follow-up issues; MERGED
+  only when no work is left in the entry). It touches no git state: wt-gc
+  removes the worktree and branch WT_GC_MERGED_DAYS days (default 7) after
+  the merge. A merged PR whose update has not run yet (seen before "state"
+  was in ACT, or while the entry was PAUSED) gets it on the next poll;
+- my PR merged without "state" in ACT, a merged review entry (no :BRANCH:),
+  or a PAUSED entry: a notification naming the command to run;
 - closed without merge: a critical notification, never a run.
 
 A change whose kind is listed in PR_SHEPHERD_ACT (comma-separated, for example
@@ -43,23 +45,35 @@ at a time. Any other change only prints
 
 Only my own PRs get runs. An entry whose PR someone else authored only
 notifies, like an entry without :BRANCH:, even when it has one; the merge
-update above still runs for it. While the entry has an open `- [ ] decide:`
-or `approve:` line, a change does not start a run either: it sends "waiting on
-your decide line" with the trigger, and is recorded as seen.
+update above still runs for it. A PAUSED entry only notifies. While the entry
+has an open `- [ ] decide:` or `approve:` line, a change does not start a run
+either: it sends "waiting on your decide line" with the trigger, and is
+recorded as seen.
+
+Only runs that start claude use one of the 3 slots. A change that finds the
+slots used, or today's cost at PR_SHEPHERD_DAILY_USD (default 10; one
+critical notification a day), stays unseen for the next poll. A run that is
+skipped before claude starts keeps the change unseen too, and notifies once
+per reason (the reason is kept in seen.json). A run that fails keeps the
+change unseen; after 2 failed runs for the same change, the change is
+recorded and a critical notification says it gave up. seen.json is written
+after each PR, and the cost of each run goes into cost.json by local date.
 
 A run:
 - works in the worktree that has the entry's :BRANCH: checked out, found in
   the clones under WT_GC_GLOBS (the wt-gc setting);
-- first fetches and fast-forwards that worktree when it is clean, and tells
-  the run when it could not;
-- is skipped when Emacs has unsaved changes in the entry's org file, or when
-  another run holds the slug's lock;
+- first fetches and fast-forwards that worktree, and tells the run when it
+  could not;
+- is skipped when Emacs has unsaved changes in the entry's org file, when
+  another run holds the slug's lock, or (except the merge update) when the
+  worktree has uncommitted changes or a process has its cwd in it;
 - is skipped, with a critical notification, unless {config}/settings.json
   runs both claude-publish-guard and claude-branch-check as PreToolUse hooks
   for Bash;
 - uses ~/.claude-work for work.org entries and ~/.claude for the rest;
 - runs `claude -p --permission-mode dontAsk` with a tool allowlist, a $5
-  budget and a 45-minute timeout. Edit and Write are denied in ~/.claude,
+  budget and a 45-minute timeout (a critical notification when it times
+  out). Edit and Write are denied in ~/.claude,
   ~/.claude-work, ~/.local/bin, ~/.config and the dotfiles repositories, so a
   run cannot change its own guard rails. The PreToolUse hooks still apply,
   and the run has PR_SHEPHERD_RUN=1, which makes claude-publish-guard block
@@ -69,13 +83,14 @@ A run:
   into the entry as `- [ ] decide:` lines with the NEXT: line pointing at
   them;
 - ends with a desktop notification. The session keeps the slug as its name.
-A run that is skipped or fails does not update seen.json, so the next poll
-tries again.
 
 Ticked decisions: a run may leave `- [ ] decide: <question> (recommended:
 <option>)` lines in an entry. Ticking one and saving the org file starts
 `--decisions` (pr-shepherd-decisions.path), which runs each entry that has
-ticked decide: or approve: lines. A ticked decide: means the recommended
+ticked decide: or approve: lines. Each poll does the same with the slots it
+has left, so a decision skipped because the org file was unsaved or the lock
+was held runs without another save. A skipped decision run notifies once per
+reason for the same ticked lines. A ticked decide: means the recommended
 option, unless the line says (chose: ...); a ticked approve: means post that
 draft. Runs post on PRs I authored on their own (replies, comments, title and
 body edits) after checking every claim with a command, the style rules and
@@ -87,11 +102,12 @@ sends a critical notification, which stays on screen. The same ticked lines
 start at most one run (decisions.json), whether it worked or failed, so saving
 again does not loop; change the lines to retry.
 
-PR_SHEPHERD_ORG_FILES (colon-separated), PR_SHEPHERD_STATE and
-PR_SHEPHERD_CLAUDE override the inputs (tests). Output goes to the journal:
-journalctl --user -u pr-shepherd
+PR_SHEPHERD_ORG_FILES (colon-separated), PR_SHEPHERD_STATE,
+PR_SHEPHERD_CLAUDE and PR_SHEPHERD_TIMEOUT (seconds) override the inputs
+(tests). Output goes to the journal: journalctl --user -u pr-shepherd
 """
 
+import datetime
 import fcntl
 import glob
 import json
@@ -110,6 +126,8 @@ STATE = os.environ.get("PR_SHEPHERD_STATE", f"{HOME}/.local/state/pr-shepherd/se
 LOCKS = os.path.join(os.path.dirname(STATE), "locks")
 DRAFTS = os.path.join(os.path.dirname(STATE), "drafts")
 TRIED = os.path.join(os.path.dirname(STATE), "decisions.json")
+COST = os.path.join(os.path.dirname(STATE), "cost.json")
+DAILY_USD = float(os.environ.get("PR_SHEPHERD_DAILY_USD", "10"))
 TICKED_RE = re.compile(r"^\s*- \[[xX]\] (?:decide|approve):")
 OPEN_ITEM_RE = re.compile(r"^\s*- \[ \] (?:decide|approve):")
 CLAUDE = os.environ.get("PR_SHEPHERD_CLAUDE", f"{HOME}/.local/bin/claude")
@@ -118,7 +136,9 @@ GLOBS = os.environ.get("WT_GC_GLOBS", "").split()
 MAX_RUNS = 3
 KEEP_DAYS = os.environ.get("WT_GC_MERGED_DAYS", "7")  # wt-gc keeps a merged worktree this long
 BUDGET = "5"
-TIMEOUT = 45 * 60
+TIMEOUT = int(os.environ.get("PR_SHEPHERD_TIMEOUT", 45 * 60))
+TRIES = 2  # failed runs for one change before it is recorded as seen
+HOOKS_MISSING = "guard hooks missing"
 
 OPEN_RE = re.compile(r"^\*+ (TODO|ONGOING|PAUSED) ")
 PR_RE = re.compile(r"github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)")
@@ -178,10 +198,11 @@ MERGE_PROMPT = """You run unattended, started by pr-shepherd: {repo}#{number}, t
 Update only that tracker entry, with the track skill. Git cleanup is not yours: wt-gc removes the worktree and the local branch {keep_days} days after the merge. Do not run any git command that changes something, and do not post, comment or create anything on GitHub.
 
 1. Check the merge: `gh pr view {number} -R {repo} --json state,mergedAt,mergedBy,mergeCommit`. If the state is not MERGED, change nothing and say so.
-2. Set the heading keyword to MERGED and :STATUS: to `merged [<mergedAt date>]`. Tick the Pending boxes the merge finished. Leave a box open only for real work left after the merge.
-3. Remove the NEXT: line, unless work is left; then NEXT: names that work.
-4. Add a dated Done: line in the Context: `Merged by <login> as <short merge commit>; wt-gc removes the worktree and branch after <mergedAt date + {keep_days} days>.`
-5. Read the last comments of the PR (`gh api repos/{repo}/issues/{number}/comments`). If a maintainer names a follow-up issue, add it as a new TODO entry next to this one, with :ISSUE:, :PARENT: {slug} and `NEXT: assess it`.
+2. Tick the Pending boxes the merge finished. Leave a box open only for real work left after the merge.
+3. If nothing is left in the entry (no open box, and NEXT: names no later work): set the heading keyword to MERGED, set :STATUS: to `merged [<mergedAt date>]`, and remove the NEXT: line.
+4. If work is left (an open box, or a NEXT: that names later work): keep the heading keyword, set :STATUS: to `PR #{number} merged [<mergedAt date>], <what is left>`, and keep NEXT: on that work. Never add a decide: line about the keyword.
+5. Add a dated Done: line in the Context: `Merged by <login> as <short merge commit>; wt-gc removes the worktree and branch after <mergedAt date + {keep_days} days>.`
+6. Read the last comments of the PR (`gh api repos/{repo}/issues/{number}/comments`). If a maintainer names a follow-up issue, add it as a new TODO entry next to this one, with :ISSUE:, :PARENT: {slug} and `NEXT: assess it`.
 
 """ + HOW + """
 
@@ -200,15 +221,17 @@ def open_entries(paths):
             lines = open(path).read().split("\n")
         except OSError:
             continue
-        props, is_open, ticked, open_items = {}, False, [], []
+        props, keyword, ticked, open_items = {}, None, [], []
         for line in lines + ["* end"]:
             if re.match(r"^\*+ ", line):
                 m = PR_RE.search(props.get("PR", ""))
-                if is_open and props.get("SLUG") and m:
+                if keyword and props.get("SLUG") and m:
                     found.append({"slug": props["SLUG"], "repo": m.group(1),
                                   "number": m.group(2), "branch": props.get("BRANCH", ""),
-                                  "org": path, "ticked": ticked, "open_items": open_items})
-                props, is_open, ticked, open_items = {}, bool(OPEN_RE.match(line)), [], []
+                                  "org": path, "ticked": ticked, "open_items": open_items,
+                                  "paused": keyword == "PAUSED"})
+                m = OPEN_RE.match(line)
+                props, keyword, ticked, open_items = {}, m and m.group(1), [], []
                 continue
             if TICKED_RE.match(line):
                 ticked.append(line.strip())
@@ -291,7 +314,9 @@ def changes(old, new):
         out.append(("state", new["state"] if new["state"] != "open" else "reopened"))
     if new["draft"] != old["draft"]:
         out.append(("ready", "back to draft" if new["draft"] else "marked ready"))
-    if new["ci"] != old["ci"] and new["ci"] in ("failure", "success"):
+    after_failure = old.get("last_ci", old["ci"]) == "failure"
+    if new["ci"] != old["ci"] and (new["ci"] == "failure"
+                                   or new["ci"] == "success" and after_failure):
         out.append(("ci", f"CI {new['ci']}"))
     if "outside" in old:  # an older seen.json counted bots and outsiders as reviewers
         if new["reviews"] > old["reviews"]:
@@ -332,14 +357,31 @@ def org_unsaved(path):
     return r.returncode == 0 and r.stdout.strip() == '"yes"'
 
 
+def busy(worktree):
+    """Why a run must not touch the worktree now, or ''."""
+    r = subprocess.run(["git", "-C", worktree, "status", "--porcelain"], capture_output=True,
+                       text=True)
+    if r.stdout.strip():
+        return "the worktree has uncommitted changes"
+    real = os.path.realpath(worktree)
+    for link in glob.glob("/proc/[0-9]*/cwd"):
+        pid = link.split("/")[2]
+        try:
+            cwd = os.readlink(link)
+            if pid != str(os.getpid()) and (cwd == real or cwd.startswith(real + "/")):
+                with open(f"/proc/{pid}/comm") as f:
+                    return f"a process ({f.read().strip()}) runs in the worktree"
+        except OSError:
+            continue
+    return ""
+
+
 def sync_worktree(path):
     """Fetch and fast-forward a clean worktree to its upstream; '' or a note."""
     def git(*args):
         return subprocess.run(["git", "-C", path, *args], capture_output=True, text=True)
     if git("rev-parse", "--abbrev-ref", "@{u}").returncode != 0:
         return ""
-    if git("status", "--porcelain").stdout.strip():
-        return "The worktree has uncommitted changes and was not synced with its upstream."
     if git("fetch", "-q").returncode != 0:
         return "git fetch failed; the branch may be behind its upstream."
     if git("merge", "--ff-only", "-q", "@{u}").returncode != 0:
@@ -370,42 +412,110 @@ def notify(title, body, urgent=False):
         pass
 
 
+def notify_skip(slug, reason):
+    """A missing guard hook is critical; other skips wait for me."""
+    notify(f"pr-shepherd: {slug}", f"run skipped: {reason}",
+           urgent=reason.startswith(HOOKS_MISSING))
+
+
+def load(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save(path, data):
+    """Write `data` to `path` at once: readers see the old file or the new one."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def update(path, change):
+    """Apply change(data) to the JSON file under a lock, so the poll and
+    --decisions, which run at the same time, do not undo each other."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = load(path)
+        change(data)
+        save(path, data)
+
+
+def mark_tried(slug, value):
+    update(TRIED, lambda tried: tried.update({slug: value}))
+
+
+def add_cost(usd):
+    day = datetime.date.today().isoformat()
+
+    def add(cost):
+        days = cost.setdefault("usd", {})
+        days[day] = round(days.get(day, 0) + usd, 4)
+    update(COST, add)
+
+
+def over_cap():
+    """True when today's runs cost DAILY_USD or more; the first time in a day
+    it also sends a critical notification."""
+    day = datetime.date.today().isoformat()
+    cost = load(COST)
+    spent = cost.get("usd", {}).get(day, 0)
+    if spent < DAILY_USD:
+        return False
+    if cost.get("warned") != day:
+        update(COST, lambda c: c.update(warned=day))
+        notify("pr-shepherd", f"daily cost cap reached (${spent:.2f} of ${DAILY_USD:g}), "
+               "no runs until tomorrow", urgent=True)
+    return True
+
+
 def run_entry(entry, trigger, ticked=None, merged=False, pr=None, me=None):
     """Start one headless run for the entry; with `ticked`, apply those
     decisions instead of following the trigger; with `merged`, only update
     the tracker after the merge. `pr` (from fetch) and `me` come from the
-    poll; without them the PR is read from GitHub. Returns (ok, message)."""
+    poll; without them the PR is read from GitHub. Returns (status, message):
+    "ok", "failed" (claude ran and failed or timed out) or "skipped" (claude
+    did not start)."""
     slug = entry["slug"]
     if not entry["branch"]:
-        return False, "no :BRANCH: in the entry"
+        return "skipped", "no :BRANCH: in the entry"
     worktree = find_worktree(entry["branch"])
     if not worktree and merged:
         worktree = os.path.dirname(entry["org"])  # the tracker update needs no checkout
     if not worktree:
-        return False, f"no worktree has {entry['branch']} checked out"
+        return "skipped", f"no worktree has {entry['branch']} checked out"
     if not merged:
         if pr is None:
             try:
                 me = gh("user", ".login")[0]
                 pr = pull(entry["repo"], entry["number"])
             except (RuntimeError, IndexError, ValueError, subprocess.SubprocessError) as e:
-                return False, f"cannot read the PR on GitHub: {e}"
+                return "skipped", f"cannot read the PR on GitHub: {e}"
         if pr["author"] != me:
-            return False, f"the PR is by {pr['author']}, not by me"
+            return "skipped", f"the PR is by {pr['author']}, not by me"
     if org_unsaved(entry["org"]):
-        return False, f"unsaved changes in {os.path.basename(entry['org'])}, save it"
+        return "skipped", f"unsaved changes in {os.path.basename(entry['org'])}, save it"
     config = f"{HOME}/.claude-work" if entry["org"].endswith("work.org") else f"{HOME}/.claude"
     missing = hooks_missing(config)
     if missing:
-        msg = f"{' and '.join(missing)} not a PreToolUse hook for Bash in {config}/settings.json"
-        notify(f"pr-shepherd: {slug}", f"run skipped: {msg}", urgent=True)
-        return False, msg
+        return "skipped", (f"{HOOKS_MISSING}: {' and '.join(missing)} not a PreToolUse hook "
+                           f"for Bash in {config}/settings.json")
+    reason = "" if merged else busy(worktree)
+    if reason:
+        return "skipped", reason
     os.makedirs(LOCKS, exist_ok=True)
     with open(os.path.join(LOCKS, f"{slug}.lock"), "w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return False, "another run holds the lock"
+            return "skipped", "another run holds the lock"
+        if ticked and load(TRIED).get(slug) == ticked:
+            return "skipped", "a run already handled these ticked lines"
         note = None if merged else sync_worktree(worktree)
         if note:
             trigger = f"{trigger}. {note}"
@@ -431,8 +541,13 @@ def run_entry(entry, trigger, ticked=None, merged=False, pr=None, me=None):
                                env=dict(os.environ, CLAUDE_CONFIG_DIR=config, PR_SHEPHERD_RUN="1"),
                                capture_output=True, text=True, timeout=TIMEOUT)
         except subprocess.TimeoutExpired:
-            notify(f"pr-shepherd: {slug}", "run timed out")
-            return False, "timed out after 45 minutes"
+            r = None
+        if ticked:  # inside the lock, so a second --decisions cannot run them again
+            mark_tried(slug, ticked)
+    if r is None:
+        add_cost(float(BUDGET))  # it may have spent all of it
+        notify(f"pr-shepherd: {slug}", "run timed out", urgent=True)
+        return "failed", f"timed out after {TIMEOUT // 60} minutes"
     try:
         out = json.loads(r.stdout)
     except ValueError:
@@ -448,14 +563,17 @@ def run_entry(entry, trigger, ticked=None, merged=False, pr=None, me=None):
     else:
         notify(f"pr-shepherd: {slug}", summary)
     cost = out.get("total_cost_usd")
-    return ok, summary + (f" (${cost:.2f})" if isinstance(cost, (int, float)) else "")
+    if isinstance(cost, (int, float)):
+        add_cost(cost)
+    return ("ok" if ok else "failed"), summary + (
+        f" (${cost:.2f})" if isinstance(cost, (int, float)) else "")
 
 
 def merge_due(entry, old):
     """True when a merged PR of mine still needs its tracker update: "state"
-    is in ACT and no merge run has finished for it."""
-    return (bool(entry["branch"]) and "state" in ACT and old is not None
-            and not old.get("tracked"))
+    is in ACT, the entry is not PAUSED and no merge run has finished for it."""
+    return (bool(entry["branch"]) and "state" in ACT and not entry["paused"]
+            and old is not None and not old.get("tracked"))
 
 
 def run_one(slug):
@@ -463,47 +581,63 @@ def run_one(slug):
     if not match:
         print(f"pr-shepherd: no open entry with :SLUG: {slug} and a :PR:")
         return 1
-    ok, msg = run_entry(match[0], "manual run")
-    print(f"{'ran' if ok else 'run failed'} {slug}: {msg}")
-    return 0 if ok else 1
+    status, msg = run_entry(match[0], "manual run")
+    if status == "skipped":
+        notify_skip(slug, msg)
+    print(f"{'ran' if status == 'ok' else 'run failed'} {slug}: {msg}")
+    return 0 if status == "ok" else 1
 
 
-def decisions():
-    """Run every entry whose ticked decide: lines were not tried yet."""
-    pending = [e for e in open_entries(ORG_FILES) if e["ticked"]]
-    if not pending:
-        return 0
-    try:
-        tried = json.load(open(TRIED))
-    except (OSError, ValueError):
-        tried = {}
-    for entry in pending:
-        slug = entry["slug"]
-        if tried.get(slug) == entry["ticked"]:
+def decisions(slots=None):
+    """Run every entry whose ticked decide: lines no run has handled yet, at
+    most `slots` runs; returns the number of runs. A skip is notified once
+    per reason for the same ticked lines (decisions.json keeps the reason);
+    a skip that waiting cannot fix (no :BRANCH:, no worktree, not my PR)
+    counts as handled."""
+    n_runs = 0
+    for entry in [e for e in open_entries(ORG_FILES) if e["ticked"]]:
+        slug, ticked = entry["slug"], entry["ticked"]
+        tried = load(TRIED).get(slug)
+        if tried == ticked:
             print(f"skip {slug}: a run already handled these ticked lines; change them to retry")
             continue
-        ok, msg = run_entry(entry, "ticked decisions", ticked=entry["ticked"])
-        print(f"{'decided' if ok else 'decision run failed'} {slug}: {msg}")
-        if not msg.startswith(("unsaved changes", "another run holds")):
-            tried[slug] = entry["ticked"]
-    os.makedirs(os.path.dirname(TRIED), exist_ok=True)
-    with open(TRIED, "w") as f:
-        json.dump(tried, f, indent=1)
-    return 0
+        held = ("no run left in this poll" if slots is not None and n_runs >= slots
+                else "daily cost cap reached" if over_cap() else "")
+        if held:
+            print(f"skip {slug}: {held}, the next poll tries again")
+            continue
+        status, msg = run_entry(entry, "ticked decisions", ticked=ticked)
+        if status != "skipped":
+            n_runs += 1
+            print(f"{'decided' if status == 'ok' else 'decision run failed'} {slug}: {msg}")
+            continue
+        print(f"decision run skipped {slug}: {msg}")
+        if msg.startswith("a run already handled"):
+            continue
+        final = msg.startswith(("no :BRANCH:", "no worktree", "the PR is by"))
+        note = ticked if final else {"ticked": ticked, "skipped": msg}
+        if tried != note:
+            mark_tried(slug, note)
+            notify_skip(slug, msg)
+    return n_runs
+
+
+def keep(old, new, **extra):
+    """The old state, so the next poll sees the change again, with the
+    outside count, already notified, from the new one."""
+    return dict(old, outside=new["outside"], **extra)
 
 
 def main(argv):
     if argv[:1] == ["--run-one"] and len(argv) == 2:
         return run_one(argv[1])
     if argv == ["--decisions"]:
-        return decisions()
+        decisions()
+        return 0
     if argv:
         print(__doc__.split("\n\n")[1])
         return 2
-    try:
-        seen = json.load(open(STATE))
-    except (OSError, ValueError):
-        seen = {}
+    seen = load(STATE)
     try:
         me = gh("user", ".login")[0]
     except (RuntimeError, IndexError, subprocess.SubprocessError) as e:
@@ -525,13 +659,44 @@ def main(argv):
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(attempt, todo))
     n_changed = n_errors = n_runs = 0
+
+    def try_run(entry, old, new, trigger, merged=False):
+        """Start a run for the change; returns what to store for the PR: the
+        new state once the change is handled, else the old one."""
+        nonlocal n_runs
+        slug = entry["slug"]
+        held = (f"{MAX_RUNS} runs in this poll" if n_runs >= MAX_RUNS
+                else "daily cost cap reached" if over_cap() else "")
+        if held:
+            print(f"skip {slug} ({trigger}): {held}, the next poll tries again")
+            return keep(old, new)
+        status, msg = run_entry(entry, trigger, merged=merged, pr=new, me=me)
+        if status == "skipped":
+            print(f"skipped {slug} ({trigger}): {msg}")
+            if old.get("skipped") != msg:
+                notify_skip(slug, msg)
+            return keep(old, new, skipped=msg)
+        n_runs += 1
+        print(f"{'ran' if status == 'ok' else 'run failed'} {slug} ({trigger}): {msg}")
+        last, tries = old.get("tries") or ["", 0]
+        tries = tries + 1 if last == trigger else 1
+        if status == "failed" and tries < TRIES:
+            return keep(old, new, tries=[trigger, tries], skipped=None)
+        if status == "failed":
+            notify(f"pr-shepherd: {slug}", f"gave up after {TRIES} tries: {trigger}",
+                   urgent=True)
+        return dict(new, tracked=True) if merged else new
+
     for entry, new in results:
+        save(STATE, seen)  # what is done is kept, even if a later run never ends
         slug, key = entry["slug"], f"{entry['repo']}#{entry['number']}"
         if isinstance(new, Exception):
             print(f"error {slug} ({key}): {new}")
             n_errors += 1
             continue
         old = seen.get(key)
+        new["last_ci"] = (old.get("last_ci", old["ci"]) if old is not None
+                          and new["ci"] == "pending" else new["ci"])
         found = changes(old, new) if old is not None else []
         outside = [text for kind, text in found if kind == "outside"]
         found = [(kind, text) for kind, text in found if kind != "outside"]
@@ -542,15 +707,9 @@ def main(argv):
             n_changed += not found
         if new["state"] == "merged" and merge_due(entry, old):
             n_changed += bool(found)
-            if n_runs >= MAX_RUNS:
-                continue  # keep the old state, the next poll runs it
-            n_runs += 1
-            ok, msg = run_entry(entry, "merged", merged=True)
-            print(f"{'ran' if ok else 'run failed'} {slug} (merged): {msg}")
-            if not ok:
-                continue
-            new["tracked"] = True
-        elif found:
+            seen[key] = try_run(entry, old, new, "merged", merged=True)
+            continue
+        if found:
             n_changed += 1
             trigger = ", ".join(text for _, text in found)
             if new["state"] == "closed":
@@ -561,30 +720,25 @@ def main(argv):
                 command = "pr-cleanup" if entry["branch"] else "resume-entry"
                 notify(f"pr-shepherd: {slug}", f"{trigger}, run /{command} {slug}")
                 print(f"notified {slug} ({trigger}): run /{command} {slug}")
-            elif not entry["branch"] or new["author"] != me:
-                # A PR I review, not mine: nothing for a run to change, so tell me.
+            elif not entry["branch"] or new["author"] != me or entry["paused"]:
+                # A PR I review, someone else's PR, or a PAUSED entry: tell me, never run.
                 notify(f"pr-shepherd: {slug}", trigger)
                 why = ("no :BRANCH:, review entry" if not entry["branch"]
-                       else f"PR by {new['author']}, not mine")
+                       else f"PR by {new['author']}, not mine" if new["author"] != me
+                       else "PAUSED")
                 print(f"notified {slug} ({trigger}): {why}")
             elif ACT & {kind for kind, _ in found} and entry["open_items"]:
                 # Nothing is pushed or posted while a decide: line is open.
                 notify(f"pr-shepherd: {slug}", f"{trigger}, waiting on your decide line")
                 print(f"notified {slug} ({trigger}): waiting on your decide line")
-            elif ACT & {kind for kind, _ in found} and n_runs < MAX_RUNS:
-                n_runs += 1
-                ok, msg = run_entry(entry, trigger, pr=new, me=me)
-                print(f"{'ran' if ok else 'run failed'} {slug} ({trigger}): {msg}")
-                if not ok:
-                    continue  # keep the old state so the next poll tries again
+            elif ACT & {kind for kind, _ in found}:
+                seen[key] = try_run(entry, old, new, trigger)
+                continue
             else:
                 print(f"would run /resume-entry {slug}: {trigger}")
         seen[key] = new
-    os.makedirs(os.path.dirname(STATE), exist_ok=True)
-    tmp = STATE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(seen, f, indent=1, sort_keys=True)
-    os.replace(tmp, STATE)
+    save(STATE, seen)
+    n_runs += decisions(slots=MAX_RUNS - n_runs)
     print(f"pr-shepherd: {len(todo)} PRs checked ({len(entries) - len(todo)} merged skipped), "
           f"{n_changed} changed, {n_runs} runs, {n_errors} errors")
     return 0
