@@ -39,6 +39,15 @@ elif args[0] == "api" and "/branches" in args[1]:
     heads = subprocess.run(["git", "ls-remote", "--heads", bare], capture_output=True,
                            text=True, check=True).stdout.split()
     jq([{"name": h.removeprefix("refs/heads/")} for h in heads[1::2]])
+elif args[0] == "api" and "/compare/" in args[1]:
+    # GitHub's compare A...B on the bare repo: "ahead" when B contains A.
+    owner = args[1].split("/")[1]
+    bare = os.path.join(os.path.dirname(d), f"{owner}.git")
+    a, b = args[1].split("/compare/")[1].split("...")
+    r = subprocess.run(["git", "--git-dir", bare, "merge-base", "--is-ancestor", a, b])
+    if r.returncode > 1:
+        sys.exit(1)  # unknown commit: 404
+    jq({"status": "ahead" if r.returncode == 0 else "diverged"})
 elif args[:2] == ["pr", "list"]:
     jq([p for p in prs if p["headRefName"] == opt("--head")])
 elif args[:2] == ["pr", "view"]:
@@ -125,6 +134,17 @@ def env(tmp_path):
 
         def set_login(self, login):
             environ["FAKE_GH_LOGIN"] = login
+
+        def update_branch_on_github(self, sha):
+            """Push SHA to upstream as a PR ref and add a merge commit there only,
+            like GitHub's "Update branch". Return the new head sha."""
+            self.git("push", "-q", "upstream", f"{sha}:refs/pull/1/head")
+            bare = ["git", "--git-dir", str(tmp_path / "org.git")]
+            tree = subprocess.run([*bare, "rev-parse", f"{sha}^{{tree}}"], env=environ,
+                                  capture_output=True, text=True, check=True).stdout.strip()
+            return subprocess.run([*bare, "commit-tree", tree, "-p", sha, "-m", "update"],
+                                  env=environ, capture_output=True, text=True,
+                                  check=True).stdout.strip()
 
         def cut_upstream_git(self):
             """Make git unable to reach upstream, like ssh without an agent key."""
@@ -352,3 +372,29 @@ def test_upstream_branches_come_from_github_not_git(env):
     out = env.wt_gc("--apply")
     assert "cannot list upstream" not in out
     assert env.git("branch", "--list", "release") != ""  # on upstream: protected
+
+
+def test_pr_head_only_on_github_is_checked_there(env, tmp_path):
+    # The maintainer clicked "Update branch": the PR head is not in the local clone.
+    sha = env.branch("feat/u")
+    head = env.update_branch_on_github(sha)
+    wt = tmp_path / "wt-u"
+    env.git("worktree", "add", "-q", str(wt), "feat/u")
+    env.prs((14, "MERGED", "feat/u", head, ME))
+    out = env.wt_gc("--apply")
+    assert f"merged   {wt} [feat/u] PR #14" in out
+    assert not wt.exists()
+
+
+def test_unpushed_commit_with_pr_head_only_on_github_is_unsure(env, tmp_path):
+    sha = env.branch("feat/v")
+    head = env.update_branch_on_github(sha)
+    wt = tmp_path / "wt-v"
+    env.git("worktree", "add", "-q", str(wt), "feat/v")
+    subprocess.run(["git", "-C", str(wt), "commit", "-q", "--allow-empty", "-m", "local"],
+                   check=True, env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
+    env.prs((15, "MERGED", "feat/v", head, ME))
+    out = env.wt_gc("--apply")
+    assert f"unsure   {wt} [feat/v] PR #15 merged: has commits not in the PR" in out
+    assert wt.is_dir()

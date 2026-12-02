@@ -134,6 +134,19 @@ pr_state() {
   fi
 }
 
+# in_pr DIR REF HEAD: true when every commit of REF is in the PR head HEAD.
+# When HEAD is not in the local clone (the maintainer clicked "Update
+# branch"), ask GitHub. An unpushed REF is unknown there, so it fails.
+in_pr() {
+  local sha status
+  if git -C "$1" cat-file -e "$3^{commit}" 2>/dev/null; then
+    git -C "$1" merge-base --is-ancestor "$2" "$3" 2>/dev/null; return
+  fi
+  sha=$(git -C "$1" rev-parse "$2") || return 1
+  status=$(gh api "repos/$base/compare/$sha...$3" -q .status 2>/dev/null) || return 1
+  [[ $status =~ ^(ahead|identical)$ ]]
+}
+
 # protected BRANCH: true for shared branches that must never be deleted.
 protected() {
   [[ $1 =~ ^(main|master)$ ]] || grep -qxF -- "$1" <<<"$upstream_heads"
@@ -153,7 +166,7 @@ worktrees() {
     read -r num state head owner <<<"$info" || true
     # Same name is not enough: every local commit must be in the PR head.
     if [[ ${state:-} =~ ^(MERGED|CLOSED)$ ]] &&
-       ! git -C "$path" merge-base --is-ancestor HEAD "$head" 2>/dev/null; then
+       ! in_pr "$path" HEAD "$head"; then
       note check unsure "$p [$branch] PR #$num ${state,,}: has commits not in the PR"
       continue
     fi
@@ -191,7 +204,7 @@ local_branches() {
     if ! info=$(pr_state "$b"); then note check error "branch $b: GitHub lookup failed"; continue; fi
     read -r num state head owner <<<"$info" || true
     [ "${state:-}" = MERGED ] || continue
-    if git -C "$main" merge-base --is-ancestor "refs/heads/$b" "$head" 2>/dev/null; then
+    if in_pr "$main" "refs/heads/$b" "$head"; then
       note todo branch "$b PR #$num merged: delete branch"
       if run git -C "$main" branch -D "$b"; then n_br=$((n_br + 1)); fi
     else
