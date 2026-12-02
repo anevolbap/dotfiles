@@ -404,7 +404,12 @@ def main(argv):
         if found:
             n_changed += 1
             trigger = ", ".join(text for _, text in found)
-            if not entry["branch"]:
+            if new["state"] in ("merged", "closed"):
+                # Cleanup deletes branches, which needs my yes: tell me, never run.
+                command = "pr-cleanup" if entry["branch"] else "resume-entry"
+                notify(f"pr-shepherd: {slug}", f"{trigger}, run /{command} {slug}")
+                print(f"notified {slug} ({trigger}): run /{command} {slug}")
+            elif not entry["branch"]:
                 # A PR I review, not mine: nothing for a run to change, so tell me.
                 notify(f"pr-shepherd: {slug}", trigger)
                 print(f"notified {slug} ({trigger}): no :BRANCH:, review entry")

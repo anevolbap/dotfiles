@@ -214,7 +214,7 @@ def test_ready_and_merged_trigger(env):
     env.set_pr(draft=False)
     assert would_run(env.run()) == ["would run /resume-entry reject-duplicate-dates: marked ready"]
     env.set_pr(draft=False, state="closed", merged=True)
-    assert would_run(env.run()) == ["would run /resume-entry reject-duplicate-dates: merged"]
+    assert "notified reject-duplicate-dates (merged)" in env.run()
     del env.api[f"repos/{REPO}/pulls/7"]
     out = env.run()
     assert "0 PRs checked (1 merged skipped)" in out and "0 errors" in out
@@ -453,4 +453,21 @@ def test_entry_without_branch_only_notifies(env):
     [line] = notifications(env)
     assert line.startswith("pr-shepherd: reject-duplicate-dates 1 new comment(s)")
     env.run()
+    assert len(notifications(env)) == 1
+
+
+def test_merge_notifies_with_the_cleanup_command_and_never_runs(env):
+    env.env["PR_SHEPHERD_ACT"] = "review,comment,ci,state"
+    env.run()
+    env.set_pr(state="closed", merged=True)
+    assert "notified reject-duplicate-dates (merged)" in env.run()
+    assert env.calls() == []
+    [line] = notifications(env)
+    assert line == "pr-shepherd: reject-duplicate-dates merged, run /pr-cleanup reject-duplicate-dates"
+
+
+def test_merge_without_act_still_notifies(env):
+    env.run()
+    env.set_pr(state="closed", merged=False)
+    assert "notified reject-duplicate-dates (closed)" in env.run()
     assert len(notifications(env)) == 1
