@@ -115,11 +115,14 @@ def env(tmp_path):
                 self.git("push", "-q", "origin", name)
             return self.git("rev-parse", name)
 
+        closed_at = {}  # PR number -> closedAt; default long ago
+
         def prs(self, *prs):
             (gh_dir / "prs.json").write_text(json.dumps([
                 {"number": n, "state": s, "headRefName": b, "headRefOid": sha,
                  "headRepositoryOwner": {"login": owner},
-                 "author": {"login": author[0] if author else owner}}
+                 "author": {"login": author[0] if author else owner},
+                 "closedAt": self.closed_at.get(n, "2020-01-01T00:00:00Z")}
                 for n, s, b, sha, owner, *author in prs
             ]))
 
@@ -397,4 +400,39 @@ def test_unpushed_commit_with_pr_head_only_on_github_is_unsure(env, tmp_path):
     env.prs((15, "MERGED", "feat/v", head, ME))
     out = env.wt_gc("--apply")
     assert f"unsure   {wt} [feat/v] PR #15 merged: has commits not in the PR" in out
+    assert wt.is_dir()
+
+
+def days_ago(n):
+    import datetime as dt
+    t = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=n)
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_recently_merged_worktree_and_branch_are_kept_for_a_week(env, tmp_path):
+    sha = env.branch("feat/r", push=False)
+    wt = tmp_path / "wt-r"
+    env.git("worktree", "add", "-q", str(wt), "feat/r")
+    sha_b = env.branch("feat/rb", push=False)
+    env.closed_at.update({16: days_ago(2), 17: days_ago(2)})
+    env.prs((16, "MERGED", "feat/r", sha, ME), (17, "MERGED", "feat/rb", sha_b, ME))
+    out = env.wt_gc("--apply")
+    kept = days_ago(-5)[:10]
+    assert f"recent   {wt} [feat/r] PR #16 merged: kept until {kept}" in out
+    assert f"recent   branch feat/rb PR #17 merged: kept until {kept}" in out
+    assert wt.is_dir() and env.git("branch", "--list", "feat/rb") != ""
+    assert "leave   2: 2 recent" in out
+    env.closed_at.update({16: days_ago(8), 17: days_ago(8)})
+    env.prs((16, "MERGED", "feat/r", sha, ME), (17, "MERGED", "feat/rb", sha_b, ME))
+    env.wt_gc("--apply")
+    assert not wt.exists() and env.git("branch", "--list", "feat/rb") == ""
+
+
+def test_recently_closed_worktree_is_kept(env, tmp_path):
+    sha = env.branch("feat/c2", push=False)
+    wt = tmp_path / "wt-c2"
+    env.git("worktree", "add", "-q", str(wt), "feat/c2")
+    env.closed_at[18] = days_ago(1)
+    env.prs((18, "CLOSED", "feat/c2", sha, ME))
+    assert "recent   " in env.wt_gc("--apply")
     assert wt.is_dir()

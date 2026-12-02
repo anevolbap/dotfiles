@@ -7,6 +7,8 @@
 # Dry run by default. With --apply:
 #   MERGED PR -> remove worktree and delete local branch
 #   CLOSED PR -> remove worktree, keep branch (it may hold unmerged work)
+# both only once the PR closed WT_GC_MERGED_DAYS days ago (default 7), so
+# ignored scratch files in the worktree survive the first week.
 # Always skipped: the main worktree, dirty or locked worktrees, open PRs,
 # branches with no PR, detached HEADs, and branches with local commits
 # that are not in the PR head (all reported for a manual look).
@@ -33,7 +35,8 @@
 # Output: one block per repo, headed "== /path/to/repo", in three groups.
 #   to do   merged, closed (worktrees), branch (local branches), missing
 #   check   dirty, no PR, detached, unsure, error, branch (with extra commits)
-#   leave   locked, then one "open" line with the open PRs
+#   leave   locked, recent (closed less than WT_GC_MERGED_DAYS days ago),
+#           then one "open" line with the open PRs
 # Each line starts with its tag; wt-gc-org reads the tags. An "error" line
 # means a GitHub lookup failed, so that item was left alone; wt-gc-org does
 # not report it. A summary ends every run. Its lines start with "--" or
@@ -55,6 +58,7 @@ done
 
 # Your GitHub login. Without it no PR can be tied to you, so stop.
 me=$(gh api user -q .login 2>/dev/null) || true
+keep_days=${WT_GC_MERGED_DAYS:-7}
 if [ -z "$me" ]; then echo "wt-gc: cannot read GitHub login (gh api user)" >&2; exit 1; fi
 
 # Per repo, set in the main loop.
@@ -117,14 +121,14 @@ repo_slug() {
   echo "${BASH_REMATCH[1]}/${BASH_REMATCH[2]%.git}"
 }
 
-# pr_state BRANCH: print "NUMBER STATE HEAD_SHA HEAD_OWNER" for the PR of
+# pr_state BRANCH: print "NUMBER STATE HEAD_SHA HEAD_OWNER CLOSED_AT" for the PR of
 # BRANCH in $base, or nothing when there is none. Fails when gh fails, so
 # a lookup error is never mistaken for "no PR". pr-<N> maps to PR N whoever
 # opened it. Other names match the newest PR with that head branch that
 # you ($me) opened.
 pr_state() {
-  local q='"\(.number) \(.state) \(.headRefOid) \(.headRepositoryOwner.login)"'
-  local fields=number,state,headRefOid,headRepositoryOwner,author out
+  local q='"\(.number) \(.state) \(.headRefOid) \(.headRepositoryOwner.login) \(.closedAt)"'
+  local fields=number,state,headRefOid,headRepositoryOwner,author,closedAt out
   if [[ $1 =~ ^pr-([0-9]+)$ ]]; then
     gh pr view "${BASH_REMATCH[1]}" -R "$base" --json "$fields" -q "$q" 2>/dev/null
   else
@@ -147,6 +151,16 @@ in_pr() {
   [[ $status =~ ^(ahead|identical)$ ]]
 }
 
+# kept_until CLOSED_AT: print the date until which a PR closed at CLOSED_AT
+# is kept, and succeed, while that date is still ahead. Fail otherwise.
+kept_until() {
+  local until
+  [[ $1 =~ ^[0-9]{4}- ]] || return 1
+  until=$(( $(date -u -d "$1" +%s) + keep_days * 86400 ))
+  [ "$until" -gt "$(date -u +%s)" ] || return 1
+  date -u -d "@$until" +%F
+}
+
 # protected BRANCH: true for shared branches that must never be deleted.
 protected() {
   [[ $1 =~ ^(main|master)$ ]] || grep -qxF -- "$1" <<<"$upstream_heads"
@@ -154,7 +168,7 @@ protected() {
 
 # worktrees MAIN: remove linked worktrees whose PR is merged or closed.
 worktrees() {
-  local main=$1 path branch locked p info num state head owner kb
+  local main=$1 path branch locked p info num state head owner closed until kb
   while IFS=$'\t' read -r path branch locked; do
     [ "$path" = "$main" ] && continue
     p=$(short "$path")
@@ -163,7 +177,10 @@ worktrees() {
     if [ "$branch" = - ]; then note check detached "$p: no branch checked out"; continue; fi
     if [ -n "$(git -C "$path" status --porcelain)" ]; then note check dirty "$p [$branch]: uncommitted changes"; continue; fi
     if ! info=$(pr_state "$branch"); then note check error "$p [$branch]: GitHub lookup failed"; continue; fi
-    read -r num state head owner <<<"$info" || true
+    read -r num state head owner closed <<<"$info" || true
+    if [[ ${state:-} =~ ^(MERGED|CLOSED)$ ]] && until=$(kept_until "$closed"); then
+      note leave recent "$p [$branch] PR #$num ${state,,}: kept until $until"; continue
+    fi
     # Same name is not enough: every local commit must be in the PR head.
     if [[ ${state:-} =~ ^(MERGED|CLOSED)$ ]] &&
        ! in_pr "$path" HEAD "$head"; then
@@ -197,13 +214,16 @@ worktrees() {
 # local_branches MAIN: delete local branches of merged PRs that no worktree
 # has checked out, when every local commit is in the PR head.
 local_branches() {
-  local main=$1 b wt info num state head owner
+  local main=$1 b wt info num state head owner closed until
   while IFS=$'\t' read -r b wt; do
     [ -n "$wt" ] && continue
     protected "$b" && continue
     if ! info=$(pr_state "$b"); then note check error "branch $b: GitHub lookup failed"; continue; fi
-    read -r num state head owner <<<"$info" || true
+    read -r num state head owner closed <<<"$info" || true
     [ "${state:-}" = MERGED ] || continue
+    if until=$(kept_until "$closed"); then
+      note leave recent "branch $b PR #$num merged: kept until $until"; continue
+    fi
     if in_pr "$main" "refs/heads/$b" "$head"; then
       note todo branch "$b PR #$num merged: delete branch"
       if run git -C "$main" branch -D "$b"; then n_br=$((n_br + 1)); fi
@@ -221,7 +241,7 @@ remote_branches() {
     b=${ref#refs/heads/}
     protected "$b" && continue
     if ! info=$(pr_state "$b"); then note check error "$b: GitHub lookup failed"; continue; fi
-    read -r num state head owner <<<"$info" || true
+    read -r num state head owner _ <<<"$info" || true
     [ "${owner:-}" = "$me" ] && [ "$sha" = "${head:-}" ] || continue
     case "${state:-}" in
       MERGED) merged+=("$b"); n_merged=$((n_merged + 1)) ;;
@@ -247,7 +267,7 @@ summary() {
   local t n=0 items=()
   local -A label=([dirty]=dirty ["no PR"]="no PR" [detached]=detached [unsure]=unsure
                   [branch]="branch with extra commits" [error]="lookup failed"
-                  [open]="open PR" [locked]=locked)
+                  [open]="open PR" [locked]=locked [recent]=recent)
   echo
   if [ $remote -eq 1 ]; then
     echo "-- $(plural "$n_repos" repo repos), --remote: nothing changed"
@@ -278,7 +298,7 @@ summary() {
     if [ "$n" -gt 0 ]; then line check "$n: $(join "${items[@]}")"; fi
 
     items=() n=0
-    for t in open locked; do
+    for t in open locked recent; do
       if [ "${count[leave/$t]:-0}" -gt 0 ]; then items+=("$(plural "${count[leave/$t]}" "${label[$t]}" "${label[$t]}$([ "$t" = open ] && echo s)")"); n=$((n + count[leave/$t])); fi
     done
     if [ "$n" -gt 0 ]; then line leave "$n: $(join "${items[@]}")"; fi
