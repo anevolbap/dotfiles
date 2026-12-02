@@ -15,7 +15,7 @@ packages. The `Makefile` links each one into place.
 |----------------|-------------------------------------------------|------------------------------|
 | `emacs/`       | Emacs 31 config (elpaca, eglot, org, eshell)    | `~/.emacs.d`                 |
 | `crkbd_layout/`| QMK keymap for the Corne (crkbd) keyboard       | `~/qmk_firmware/.../keymaps` |
-| `local/`       | Scripts in `~/.local/bin` and systemd user units | `~`                         |
+| `local/`       | Scripts in `~/.local/bin`, systemd user units, global gitignore | `~`          |
 | `claude/`      | Claude Code agents, commands and skills         | `~/.claude`, `~/.claude-*`   |
 | `dunst/`       | dunst notification daemon, replaces xfce4-notifyd | `~`                        |
 | `sway/`        | sway window manager config                      | `~`                          |

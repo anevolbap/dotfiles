@@ -1,0 +1,6 @@
+# Global gitignore (core.excludesFile default), linked by `make local`.
+# Applies to every repo, so nothing here needs a commit in someone else's .gitignore.
+**/.claude/settings.local.json
+.project
+# Worktrees live in each repo's .claude/worktrees/ (see the Worktrees rule in ~/CLAUDE.md).
+**/.claude/worktrees/
