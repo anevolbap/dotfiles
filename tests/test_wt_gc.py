@@ -32,6 +32,13 @@ if args[0] == "pr" and os.environ.get("FAKE_GH_FAIL"):
     sys.exit(1)
 if args[:2] == ["api", "user"]:
     print(os.environ["FAKE_GH_LOGIN"])
+elif args[0] == "api" and "/branches" in args[1]:
+    # Branch names from the local bare repo that stands in for github.com/OWNER/proj.
+    owner = args[1].split("/")[1]
+    bare = os.path.join(os.path.dirname(d), f"{owner}.git")
+    heads = subprocess.run(["git", "ls-remote", "--heads", bare], capture_output=True,
+                           text=True, check=True).stdout.split()
+    jq([{"name": h.removeprefix("refs/heads/")} for h in heads[1::2]])
 elif args[:2] == ["pr", "list"]:
     jq([p for p in prs if p["headRefName"] == opt("--head")])
 elif args[:2] == ["pr", "view"]:
@@ -64,6 +71,7 @@ def env(tmp_path):
         "FAKE_GH_DIR": str(gh_dir),
         "FAKE_GH_LOGIN": ME,
         "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_SSH_COMMAND": "false",  # a remote without an insteadOf rewrite fails fast
         "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
         "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
     }
@@ -117,6 +125,11 @@ def env(tmp_path):
 
         def set_login(self, login):
             environ["FAKE_GH_LOGIN"] = login
+
+        def cut_upstream_git(self):
+            """Make git unable to reach upstream, like ssh without an agent key."""
+            subprocess.run(["git", "config", "--file", str(home / ".gitconfig"), "--unset",
+                            f"url.{tmp_path / 'org.git'}.insteadOf"], check=True)
 
         def fail_gh(self):
             environ["FAKE_GH_FAIL"] = "1"
@@ -328,3 +341,14 @@ def test_branch_with_extra_commits_is_a_check_not_a_removal(env):
     assert "branch   feat/a PR #1 merged: has commits not in the PR, kept" in out
     block = summary(out)
     assert block[1:] == ["   remove  nothing", "   check   1: 1 branch with extra commits"]
+
+
+def test_upstream_branches_come_from_github_not_git(env):
+    # Under systemd the ssh agent has no key, so git cannot reach upstream.
+    sha = env.branch("release", push=False)
+    env.git("push", "-q", "upstream", "release")
+    env.prs((5, "MERGED", "release", sha, ME))
+    env.cut_upstream_git()
+    out = env.wt_gc("--apply")
+    assert "cannot list upstream" not in out
+    assert env.git("branch", "--list", "release") != ""  # on upstream: protected

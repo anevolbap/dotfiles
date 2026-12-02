@@ -21,7 +21,7 @@
 #   only a PR you opened (`gh api user`), so a branch that shares a name with
 #   someone else's PR counts as "no PR".
 # Never touched: main, master, and any branch name that exists on upstream
-#   right now (checked with `git ls-remote`, not with stale tracking refs).
+#   right now (checked with the GitHub API, not with stale tracking refs).
 #   A repo whose upstream cannot be reached is skipped.
 #
 # --remote prints one `git push origin --delete` command, to run by hand, for
@@ -292,11 +292,11 @@ for repo in "${repos[@]}"; do
     echo "skip     no GitHub upstream or origin remote"; continue
   fi
   upstream_heads=""
-  if git -C "$main" remote get-url upstream >/dev/null 2>&1; then
-    if ! upstream_heads=$(git -C "$main" ls-remote --heads upstream); then
+  if up=$(repo_slug "$main" upstream); then
+    # gh, not git ls-remote: under systemd the ssh agent has no key.
+    if ! upstream_heads=$(gh api "repos/$up/branches?per_page=100" --paginate -q '.[].name' 2>/dev/null); then
       echo "skip     cannot list upstream branches"; continue
     fi
-    upstream_heads=$(sed 's|.*refs/heads/||' <<<"$upstream_heads")
   fi
 
   if [ $remote -eq 1 ]; then
