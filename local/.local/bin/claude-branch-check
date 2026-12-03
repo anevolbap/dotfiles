@@ -4,11 +4,14 @@
 Reads the Claude Code hook JSON on stdin. If the command commits on a shared
 branch (main, master, develop, gallery), exits 2 to block the tool call and
 surfaces the reason to the model. Otherwise exits 0 and prints the current
-branch so the model knows where it is committing.
+branch so the model knows where it is committing. git commit, merge,
+cherry-pick, revert and am all count as commits, also after global options
+(git -c x=y commit, git --no-pager commit); merge --abort and --quit, and
+plumbing such as merge-base or commit-graph, do not.
 
-It also blocks commands that stage everything (git add -A, --all, -u, . and
-git commit -a): several sessions often share one checkout, so these would
-sweep in another session's changes.
+It also blocks commands that stage everything (git add -A, --all, -u, -Av,
+., ./, :/ and git commit -a): several sessions often share one checkout, so
+these would sweep in another session's changes.
 
 The branch is read from the repository the commit actually runs in, which is
 not always the session's cwd: a command may target another repository with
@@ -26,19 +29,26 @@ import sys
 
 SHARED_BRANCHES = {"main", "master", "develop", "gallery"}
 
-# A commit invocation, optionally preceded by `-C <path>`.
-COMMIT_RE = re.compile(r"\bgit\s+(?:-C\s+(?P<dir>'[^']*'|\"[^\"]*\"|\S+)\s+)?commit\b")
+# git global options before the subcommand: -C <path> (kept as "dir"), the
+# options that take a value, and flags such as --no-pager.
+WORD = r"(?:'[^']*'|\"[^\"]*\"|\S+)"
+GLOBAL = (rf"(?:(?:-C\s+(?P<dir>{WORD})"
+          rf"|(?:-c|--git-dir|--work-tree|--namespace|--config-env)\s+{WORD}"
+          r"|-\S+)\s+)*")
+
+# A command that makes a commit on the current branch. Plumbing (merge-base,
+# commit-tree) and merge --abort or --quit do not.
+COMMIT_RE = re.compile(
+    rf"\bgit\s+{GLOBAL}(?P<cmd>commit|cherry-pick|merge|revert|am)\b(?!-)"
+    r"(?!\s+--(?:abort|quit)\b)")
 
 # A `cd <path>` at the start of the command, of a chained segment, or of a line.
 CD_RE = re.compile(r"(?:^|&&|\|\||;|\n)\s*cd\s+(?P<dir>'[^']*'|\"[^\"]*\"|\S+)")
 
-# Plumbing that is not a commit to a branch.
-PLUMBING_RE = re.compile(r"\bgit\s+commit-(tree|graph)\b")
-
 # Commands that stage everything in the checkout.
 SWEEP_RE = re.compile(
-    r"\bgit\s+(?:-[Cc]\s+\S+\s+)*"
-    r"(?:add\b[^;&|\n]*?\s(?:-A|--all|-u|--update|\.)(?=\s|$|[;&|])"
+    rf"\bgit\s+{GLOBAL}"
+    r"(?:add\b[^;&|\n]*?\s(?:-[A-Za-z]*[Au][A-Za-z]*|--all|--update|\./?|:/)(?=\s|$|[;&|])"
     r"|commit\b[^;&|\n]*?\s(?:--all\b|-[A-Za-z]*a[A-Za-z]*\b))"
 )
 
@@ -91,9 +101,8 @@ def main() -> int:
             "Other sessions may have changes in this checkout. Stage explicit paths.\n"
         )
         return 2
-    if not COMMIT_RE.search(cmd):
-        return 0
-    if PLUMBING_RE.search(cmd):
+    commit = COMMIT_RE.search(cmd)
+    if not commit:
         return 0
 
     cwd = data.get("cwd") or "."
@@ -117,8 +126,9 @@ def main() -> int:
         return 0
 
     if branch in SHARED_BRANCHES:
+        verb = "commit" if commit.group("cmd") == "commit" else f"run git {commit.group('cmd')}"
         sys.stderr.write(
-            f"Refusing to commit on shared branch '{branch}'. "
+            f"Refusing to {verb} on shared branch '{branch}'. "
             "Switch to a feature branch first.\n"
         )
         return 2

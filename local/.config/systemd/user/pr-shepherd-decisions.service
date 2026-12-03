@@ -4,8 +4,15 @@ Description=Apply ticked decide: lines with a headless run per entry
 [Service]
 Type=oneshot
 # WT_GC_GLOBS (the clones to search for a worktree) comes from the wt-gc
-# setting.
+# setting; PR_SHEPHERD_DAILY_USD and the rest from pr-shepherd.env, as for
+# pr-shepherd.service.
 EnvironmentFile=-%h/.config/wt-gc.env
+EnvironmentFile=-%h/.config/pr-shepherd.env
+# git reaches GitHub over HTTPS through the gh credential helper: under
+# systemd there is no ssh agent, so git@github.com: URLs would fail.
+Environment=GIT_CONFIG_COUNT=1
+Environment=GIT_CONFIG_KEY_0=url.https://github.com/.insteadOf
+Environment=GIT_CONFIG_VALUE_0=git@github.com:
 ExecStart=%h/.local/bin/pr-shepherd --decisions
 # One 45-minute run per entry with ticked lines.
 TimeoutStartSec=3h

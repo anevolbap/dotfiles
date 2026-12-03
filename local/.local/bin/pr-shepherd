@@ -62,8 +62,11 @@ after each PR, and the cost of each run goes into cost.json by local date.
 A run:
 - works in the worktree that has the entry's :BRANCH: checked out, found in
   the clones under WT_GC_GLOBS (the wt-gc setting);
-- first fetches and fast-forwards that worktree, and tells the run when it
-  could not;
+- first fetches the PR head (git fetch https://github.com/<repo>.git
+  pull/<N>/head, not the branch upstream) and fast-forwards the worktree to
+  it when it is the head the API reported and HEAD is an ancestor of it. It
+  never merges or rebases main. When it could not, it tells the run why
+  (local commits not in the PR head are left alone);
 - is skipped when Emacs has unsaved changes in the entry's org file, when
   another run holds the slug's lock, or (except the merge update) when the
   worktree has uncommitted changes or a process has its cwd in it;
@@ -376,16 +379,24 @@ def busy(worktree):
     return ""
 
 
-def sync_worktree(path):
-    """Fetch and fast-forward a clean worktree to its upstream; '' or a note."""
+def sync_worktree(path, repo, number, sha):
+    """Fast-forward a clean worktree to the PR head on GitHub, the commit
+    `sha` the API reported; '' or a note for the run. It never merges or
+    rebases anything else."""
     def git(*args):
         return subprocess.run(["git", "-C", path, *args], capture_output=True, text=True)
-    if git("rev-parse", "--abbrev-ref", "@{u}").returncode != 0:
-        return ""
-    if git("fetch", "-q").returncode != 0:
-        return "git fetch failed; the branch may be behind its upstream."
-    if git("merge", "--ff-only", "-q", "@{u}").returncode != 0:
-        return "The branch has diverged from its upstream and was not synced."
+    if git("fetch", "-q", f"https://github.com/{repo}.git",
+           f"pull/{number}/head").returncode != 0:
+        return "git fetch of the PR head failed; the branch may be behind the PR."
+    head = git("rev-parse", "FETCH_HEAD").stdout.strip()
+    if head != sha:
+        return (f"The PR head fetched ({head[:7]}) is not the head the API reported "
+                f"({sha[:7]}); the worktree was not synced.")
+    if git("merge-base", "--is-ancestor", "HEAD", head).returncode != 0:
+        return ("The branch has commits that are not in the PR head on GitHub; the worktree "
+                "was not synced. Check them before you push.")
+    if git("merge", "--ff-only", "-q", head).returncode != 0:
+        return "The fast-forward to the PR head failed; the worktree was not synced."
     return ""
 
 
@@ -516,7 +527,8 @@ def run_entry(entry, trigger, ticked=None, merged=False, pr=None, me=None):
             return "skipped", "another run holds the lock"
         if ticked and load(TRIED).get(slug) == ticked:
             return "skipped", "a run already handled these ticked lines"
-        note = None if merged else sync_worktree(worktree)
+        note = None if merged else sync_worktree(worktree, entry["repo"], entry["number"],
+                                                 pr["sha"])
         if note:
             trigger = f"{trigger}. {note}"
         os.makedirs(DRAFTS, exist_ok=True)

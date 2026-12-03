@@ -44,6 +44,12 @@ def repo(tmp_path):
         "git commit -a -m x",
         "git commit -am x",
         "git commit --all -m x",
+        "git add -Av",
+        "git add -vA",
+        "git add ./",
+        "git add :/",
+        "git --no-pager add -A",
+        "git -c core.quotepath=off add .",
     ],
 )
 def test_blocks_staging_everything(command, tmp_path):
@@ -58,6 +64,8 @@ def test_blocks_staging_everything(command, tmp_path):
         "git add src/a.py tests/b.py",
         "git add .gitignore",
         "git add -p src/a.py",
+        "git add ./src/a.py",
+        "git add -v src/a.py",
         "git commit --amend --no-edit",
         'git commit -m "never use git add -A"',
         "git status",
@@ -79,3 +87,31 @@ def test_allows_commit_on_feature_branch(repo):
     result = run_hook("git commit -m x", repo)
     assert result.returncode == 0
     assert "feat/x" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git -c user.name=x commit -m x",
+        "git --no-pager commit -m x",
+        "git -C {repo} --no-pager commit -m x",
+        "git -c 'user.name=a b' commit -m x",
+        "git merge feat/x",
+        "git cherry-pick abc123",
+        "git revert abc123",
+        "git am fix.patch",
+        "git commit-graph write && git commit -m x",
+    ],
+)
+def test_blocks_commits_on_shared_branch_in_any_form(command, repo):
+    result = run_hook(command.format(repo=repo), repo)
+    assert result.returncode == 2
+    assert "shared branch 'main'" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["git merge-base main HEAD", "git merge --abort", "git cherry-pick --quit", "git status"],
+)
+def test_allows_reads_and_aborts_on_shared_branch(command, repo):
+    assert run_hook(command, repo).returncode == 0

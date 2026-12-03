@@ -103,8 +103,8 @@ def person(login, association="MEMBER", kind=None):
 
 
 def git(*args):
-    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True,
-                   capture_output=True)
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                          check=True, capture_output=True, text=True).stdout.strip()
 
 
 class Env:
@@ -134,7 +134,11 @@ class Env:
                         FAKE_GH_DIR=str(tmp_path), PR_SHEPHERD_ORG_FILES=str(self.org),
                         PR_SHEPHERD_STATE=str(self.state),
                         PR_SHEPHERD_CLAUDE=str(bin_dir / "claude"),
-                        WT_GC_GLOBS=f"{tmp_path}/clones/*/")
+                        WT_GC_GLOBS=f"{tmp_path}/clones/*/",
+                        # https://github.com/<repo>.git is tmp_path/github/<repo>.git
+                        GIT_CONFIG_COUNT="1",
+                        GIT_CONFIG_KEY_0=f"url.{tmp_path}/github/.insteadOf",
+                        GIT_CONFIG_VALUE_0="https://github.com/")
         self.set_pr()
 
     def calls(self):
@@ -379,20 +383,68 @@ def test_work_org_entries_use_the_work_config(tmp_path):
     assert env.calls()[0]["config"] == str(env.home / ".claude-work")
 
 
-def test_run_fast_forwards_a_clean_worktree(env):
-    bare = env.dir / "remote.git"
-    git("init", "-q", "--bare", str(bare))
-    git("-C", str(env.worktree), "remote", "add", "origin", str(bare))
-    git("-C", str(env.worktree), "push", "-q", "-u", "origin", "feat/dup-dates")
-    other = env.dir / "other"
-    git("clone", "-q", "-b", "feat/dup-dates", str(bare), str(other))
-    git("-C", str(other), "commit", "-q", "--allow-empty", "-m", "merge main")
-    git("-C", str(other), "push", "-q")
+def publish_pr_head(env, *messages):
+    """Set refs/pull/7/head on the fake GitHub to the worktree's HEAD plus one
+    empty commit per message, without touching the worktree; its sha."""
+    bare = env.dir / "github" / f"{REPO}.git"
+    if not bare.exists():
+        git("init", "-q", "--bare", str(bare))
+    sha = git("-C", str(env.worktree), "rev-parse", "HEAD")
+    for message in messages:
+        sha = git("-C", str(env.worktree), "commit-tree", f"{sha}^{{tree}}", "-p", sha,
+                  "-m", message)
+    git("-C", str(env.worktree), "push", "-q", str(bare), f"{sha}:refs/pull/7/head")
+    return sha
+
+
+def test_run_fast_forwards_to_the_pr_head(env):
+    head = publish_pr_head(env, "merge main")
+    env.set_pr(sha=head)
     env.run("--run-one", "reject-duplicate-dates")
-    head = subprocess.run(["git", "-C", str(env.worktree), "log", "-1", "--format=%s"],
-                          capture_output=True, text=True).stdout.strip()
-    assert head == "merge main"
-    assert "not synced" not in env.calls()[0]["args"][-1]
+    assert git("-C", str(env.worktree), "rev-parse", "HEAD") == head
+    assert "synced" not in env.calls()[0]["args"][-1]
+
+
+def test_local_commits_not_in_the_pr_head_are_left_alone(env):
+    env.set_pr(sha=publish_pr_head(env))
+    git("-C", str(env.worktree), "commit", "-q", "--allow-empty", "-m", "local only")
+    local = git("-C", str(env.worktree), "rev-parse", "HEAD")
+    env.run("--run-one", "reject-duplicate-dates")
+    assert git("-C", str(env.worktree), "rev-parse", "HEAD") == local
+    assert "commits that are not in the PR head" in env.calls()[0]["args"][-1]
+
+
+def test_pr_head_that_moved_since_the_api_call_is_not_synced(env):
+    before = git("-C", str(env.worktree), "rev-parse", "HEAD")
+    publish_pr_head(env, "pushed later")
+    env.set_pr(sha=before)
+    env.run("--run-one", "reject-duplicate-dates")
+    assert git("-C", str(env.worktree), "rev-parse", "HEAD") == before
+    assert "is not the head the API reported" in env.calls()[0]["args"][-1]
+
+
+def test_failed_fetch_of_the_pr_head_is_told_to_the_run(env):
+    env.run("--run-one", "reject-duplicate-dates")
+    assert "git fetch of the PR head failed" in env.calls()[0]["args"][-1]
+
+
+UNITS = SCRIPT.parents[2] / ".config/systemd/user"
+
+
+@pytest.mark.parametrize("unit", ["pr-shepherd.service", "pr-shepherd-decisions.service",
+                                  "wt-gc.service"])
+def test_units_reach_github_over_https(unit):
+    lines = (UNITS / unit).read_text().splitlines()
+    for line in ("Environment=GIT_CONFIG_COUNT=1",
+                 "Environment=GIT_CONFIG_KEY_0=url.https://github.com/.insteadOf",
+                 "Environment=GIT_CONFIG_VALUE_0=git@github.com:"):
+        assert line in lines, line
+
+
+def test_decisions_unit_loads_the_settings_of_the_poll():
+    lines = (UNITS / "pr-shepherd-decisions.service").read_text().splitlines()
+    assert "EnvironmentFile=-%h/.config/wt-gc.env" in lines
+    assert "EnvironmentFile=-%h/.config/pr-shepherd.env" in lines
 
 
 # Ticked decisions
