@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""
+issue-queue: propose open-source issues to take, as tick lines in an org entry.
+
+    issue-queue                     dry run: print the lines --apply would add
+    issue-queue --propose --apply   add them (issue-queue.timer, every Monday)
+    issue-queue --take              turn ticked lines into TODO entries (on save)
+
+--propose reads the open issues with no assignee of each repo in
+ISSUE_QUEUE_REPOS. It keeps an issue I opened, or one with a label in
+ISSUE_QUEUE_LABELS (any letter case). It drops an issue that an open pull
+request references (a cross-referenced event in its timeline), one whose URL
+is in a :ISSUE: or :PR: of any entry, open or closed, in the files of
+PR_SHEPHERD_ORG_FILES, and one proposed before (the state file, or a line
+already in the queue). My issues come first, then the most recently updated,
+up to ISSUE_QUEUE_MAX per run. Timelines are fetched only for the issues it
+gets to.
+
+Each issue becomes one line in the "Work queue" entry of ISSUE_QUEUE_ORG,
+found by its :ISSUE_QUEUE: t property and created at the end of the first
+top-level section when missing:
+
+    - [ ] decide: take [[url][repo#N]] "title"? (labels, opened DATE by LOGIN) [proposed DATE]
+
+An unticked line older than ISSUE_QUEUE_EXPIRE_DAYS is removed. While a line
+is open the entry is TODO with a NEXT: line, so it shows in the agenda "p"
+view; with none open it turns DONE. Other lines in the entry are kept. The
+proposed URLs go into the state file only after the entry is written. A
+desktop notification says how many issues are new.
+
+--take turns each ticked line of the entry into a TODO entry right after it,
+at the same level, with a :SLUG: made from the title (2 to 5 words, no
+numbers, unique across the scanned files) and NEXT: run /assess-issue. Then
+it removes the line. It needs no GitHub call. With no ticked line it only
+reads ISSUE_QUEUE_ORG and exits, since it runs on every save.
+
+The org file is never written while Emacs has unsaved changes in it, or when
+it cannot be parsed (no top-level heading, two queue entries): the run says
+why, exits 1 and changes nothing. A write replaces the file at once (temp
+file and rename), and only when the entry changed.
+
+Settings come from the environment, like the other scripts:
+ISSUE_QUEUE_REPOS (space-separated owner/repo), ISSUE_QUEUE_LABELS
+(comma-separated), ISSUE_QUEUE_MAX (5), ISSUE_QUEUE_EXPIRE_DAYS (14),
+ISSUE_QUEUE_ORG (~/Documents/org/projects.org), PR_SHEPHERD_ORG_FILES and
+ISSUE_QUEUE_STATE (~/.local/state/issue-queue/proposed.json).
+"""
+
+import itertools
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import date, timedelta
+
+HOME = os.path.expanduser("~")
+REPOS = os.environ.get(
+    "ISSUE_QUEUE_REPOS", "example-org/widget-kit example-org/GadgetPy pymc-devs/pymc"
+).split()
+LABELS = {
+    x.strip().lower()
+    for x in os.environ.get("ISSUE_QUEUE_LABELS", "bug,help wanted,good first issue").split(",")
+    if x.strip()
+}
+MAX = int(os.environ.get("ISSUE_QUEUE_MAX", "5"))
+EXPIRE_DAYS = int(os.environ.get("ISSUE_QUEUE_EXPIRE_DAYS", "14"))
+ORG = os.path.expanduser(os.environ.get("ISSUE_QUEUE_ORG", f"{HOME}/Documents/org/projects.org"))
+SCANNED = [
+    os.path.expanduser(p)
+    for p in os.environ.get(
+        "PR_SHEPHERD_ORG_FILES",
+        f"{HOME}/Documents/org/projects.org:{HOME}/Documents/work/org/work.org",
+    ).split(":")
+    if p
+]
+STATE = os.path.expanduser(
+    os.environ.get("ISSUE_QUEUE_STATE", f"{HOME}/.local/state/issue-queue/proposed.json")
+)
+HEADING = "Work queue :queue:"
+SUMMARY = "Issues proposed by issue-queue. Tick one and save the file to turn it into a TODO entry."
+NEXT = "NEXT: tick the issues you want to take"
+MARK_RE = re.compile(r"^\s*:ISSUE_QUEUE:\s+t\s*$")
+HEAD_RE = re.compile(r"^(\*+) ")
+ISSUE_RE = re.compile(r"github\.com/([^/\s\]]+/[^/\s\]]+)/(?:issues|pull)/(\d+)")
+BOX_RE = re.compile(r"^\s*- \[[ xX]\] ")
+OPEN_RE = re.compile(r"^\s*- \[ \] ")
+TICKED_RE = re.compile(r"^\s*- \[[xX]\] decide: take ", re.M)
+TAKE_RE = re.compile(
+    r'^\s*- \[(?P<mark>[ xX])\] decide: take \[\[(?P<url>[^\]]+)\]\[[^\]]*\]\] '
+    r'"(?P<title>.*)"\? \(.*\) \[proposed (?P<date>\d{4}-\d{2}-\d{2})\]\s*$'
+)
+ISSUES_JQ = (
+    ".[] | select(.pull_request == null) | {number, title, html_url, created_at, updated_at,"
+    " user: .user.login, labels: [.labels[].name]} | tojson"
+)
+TIMELINE_JQ = (
+    '.[] | select(.event == "cross-referenced" and .source.issue.pull_request != null'
+    ' and .source.issue.state == "open") | .source.issue.html_url'
+)
+STOP = set(
+    "a an the and or but of to in on at by for from with without into as is are was were be"
+    " been it its this that these those when while if then than not no do does did doesnt"
+    " dont isnt cant should would could can will may might must via using per bug feature"
+    " request enhancement".split()
+)
+
+
+def key(repo, number):
+    """owner/repo#N in lower case: the same for an issue and its /pull/ URL."""
+    return f"{repo.lower()}#{number}"
+
+
+def scan(paths):
+    """The issue keys of every :ISSUE: and :PR:, and every :SLUG:, in `paths`."""
+    tracked, slugs = set(), set()
+    for path in paths:
+        try:
+            text = open(path).read()
+        except OSError:
+            continue
+        for value in re.findall(r"^\s*:(?:ISSUE|PR):(.*)$", text, re.M):
+            tracked |= {key(*m) for m in ISSUE_RE.findall(value)}
+        slugs |= set(re.findall(r"^\s*:SLUG:\s*(\S+)", text, re.M))
+    return tracked, slugs
+
+
+def gh(path, jq):
+    r = subprocess.run(["gh", "api", path, "--paginate", "--jq", jq],
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip().splitlines()[-1] if r.stderr.strip() else path)
+    return [line for line in r.stdout.split("\n") if line]
+
+
+def candidates(me, seen, errors):
+    """Issues to propose before the timeline check, in proposal order."""
+    found = []
+    for repo in REPOS:
+        try:
+            rows = gh(f"repos/{repo}/issues?state=open&assignee=none&per_page=100", ISSUES_JQ)
+        except (RuntimeError, subprocess.SubprocessError) as e:
+            print(f"issue-queue: {repo}: {e}")
+            errors.append(repo)
+            continue
+        for row in rows:
+            issue = dict(json.loads(row), repo=repo)
+            mine = issue["user"] == me
+            if (mine or LABELS & {x.lower() for x in issue["labels"]}) and key(
+                repo, issue["number"]
+            ) not in seen:
+                found.append(issue)
+    found.sort(key=lambda i: i["updated_at"], reverse=True)
+    found.sort(key=lambda i: i["user"] != me)
+    return found
+
+
+def proposal(issue, today):
+    labels = ", ".join(issue["labels"]) or "no label"
+    short = issue["repo"].split("/")[1]
+    return (
+        f'- [ ] decide: take [[{issue["html_url"]}][{short}#{issue["number"]}]] '
+        f'"{issue["title"].strip()}"? ({labels}, opened {issue["created_at"][:10]} by '
+        f'{issue["user"]}) [proposed {today}]'
+    )
+
+
+def find_queue(lines):
+    """(start, own_end, end) of the queue entry, or None. own_end is its first
+    sub-heading. Raises ValueError when the file has no place for it."""
+    marks = [i for i, line in enumerate(lines) if MARK_RE.match(line)]
+    if len(marks) > 1:
+        raise ValueError(f"{len(marks)} entries have :ISSUE_QUEUE: t")
+    if not marks:
+        if not any(line.startswith("* ") for line in lines):
+            raise ValueError("no top-level heading to put the queue entry under")
+        return None
+    heads = [j for j in range(marks[0]) if HEAD_RE.match(lines[j])]
+    if not heads:
+        raise ValueError(":ISSUE_QUEUE: t is not under a heading")
+    start = heads[-1]
+    level = len(HEAD_RE.match(lines[start]).group(1))
+    end = next(
+        (k for k in range(start + 1, len(lines))
+         if HEAD_RE.match(lines[k]) and len(HEAD_RE.match(lines[k]).group(1)) <= level),
+        len(lines),
+    )
+    own_end = next((k for k in range(start + 1, end) if HEAD_RE.match(lines[k])), end)
+    return start, own_end, end
+
+
+def settle(own, new, today):
+    """The entry's own lines (heading to first sub-heading) with `new` lines
+    added, and the keyword, CLOSED: and NEXT: set from what is left open."""
+    head, body = own[0], own[1:]
+    closed = body[0] if body and body[0].startswith("CLOSED:") else ""
+    body = [x for x in body[1 if closed else 0:] if not x.startswith("NEXT:")]
+    boxes = [i for i, x in enumerate(body) if BOX_RE.match(x)]
+    if new:
+        if boxes:
+            at = boxes[-1] + 1
+        elif "Pending:" in body:
+            at = body.index("Pending:") + 1
+        else:
+            while body and not body[-1].strip():
+                body.pop()
+            body += ["", "Pending:"]
+            at = len(body)
+        body[at:at] = new
+    elif not boxes and "Pending:" in body:
+        body.remove("Pending:")
+    while body and not body[-1].strip():
+        body.pop()
+    is_open = any(OPEN_RE.match(x) for x in body)
+    keyword = "TODO" if is_open else "DONE"
+    head = re.sub(r"^(\*+) (?:(?:TODO|DONE) )?", lambda m: f"{m.group(1)} {keyword} ", head,
+                  count=1)
+    plan = [] if is_open else [closed or f"CLOSED: [{today:%Y-%m-%d %a}]"]
+    return [head] + plan + body + (["", NEXT] if is_open else []) + [""]
+
+
+def org_unsaved(path):
+    """True when the Emacs daemon has unsaved changes in `path`."""
+    expr = (f'(let ((b (find-buffer-visiting "{path}"))) '
+            "(if (and b (buffer-modified-p b)) \"yes\" \"no\"))")
+    try:
+        r = subprocess.run(["emacsclient", "-e", expr], capture_output=True, text=True,
+                           timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0 and r.stdout.strip() == '"yes"'
+
+
+def write_org(path, old, text):
+    """Replace `path` with `text` at once; '' or why it was not written."""
+    if org_unsaved(path):
+        return "Emacs has unsaved changes in it"
+    real = os.path.realpath(path)
+    if open(real).read() != old:
+        return "it changed while issue-queue ran"
+    folder, name = os.path.split(real)
+    tmp = os.path.join(folder, f".{name}.{os.getpid()}.tmp")  # not *.org: the agenda globs those
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.chmod(tmp, os.stat(real).st_mode & 0o7777)
+    os.replace(tmp, real)
+    return ""
+
+
+def notify(title, body):
+    try:
+        subprocess.run(["notify-send", title, body], timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def load(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save(path, data):
+    """Write `data` to `path` at once: readers see the old file or the new one."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def read_org():
+    """The text of ISSUE_QUEUE_ORG, its lines and find_queue(lines)."""
+    old = open(ORG).read()
+    lines = old.split("\n")
+    return old, lines, find_queue(lines)
+
+
+def propose(apply):
+    today = date.today()
+    try:
+        old, lines, found = read_org()
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        print(f"issue-queue: cannot use {ORG}: {e}")
+        return 1
+    tracked, _ = scan(dict.fromkeys(SCANNED + [ORG]))
+    state = load(STATE)
+    queued = "\n".join(lines[found[0]:found[2]]) if found else ""
+    seen = tracked | {key(*m) for m in ISSUE_RE.findall("\n".join(state) + "\n" + queued)}
+    try:
+        me = gh("user", ".login")[0]
+    except (RuntimeError, IndexError, subprocess.SubprocessError) as e:
+        print(f"issue-queue: cannot reach GitHub: {e}")
+        return 1
+    errors, new = [], []
+    for issue in candidates(me, seen, errors):
+        if len(new) >= MAX:
+            break
+        name = f"{issue['repo']}#{issue['number']}"
+        try:
+            refs = gh(f"repos/{issue['repo']}/issues/{issue['number']}/timeline?per_page=100",
+                      TIMELINE_JQ)
+        except (RuntimeError, subprocess.SubprocessError) as e:
+            print(f"issue-queue: {name}: {e}")
+            errors.append(name)
+            continue
+        if refs:
+            print(f"issue-queue: skip {name}: open PR {refs[0]}")
+            continue
+        new.append(issue)
+    added = [proposal(i, today) for i in new]
+    for line in added:
+        print(line)
+    if not apply:
+        print(f"issue-queue: dry run, {len(added)} new issue(s); --apply adds them to {ORG}")
+        return 1 if errors else 0
+    try:
+        old, lines, found = read_org()  # again: it may have been saved during the calls
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        print(f"issue-queue: cannot use {ORG}: {e}")
+        return 1
+    if found is None and not added:
+        print(f"issue-queue: {ORG}: nothing to propose")
+        return 1 if errors else 0
+    if found is None:
+        first = next(i for i, line in enumerate(lines) if line.startswith("* "))
+        at = next((k for k in range(first + 1, len(lines)) if lines[k].startswith("* ")),
+                  len(lines))
+        lines[at:at] = [f"** TODO {HEADING}", ":PROPERTIES:", ":ISSUE_QUEUE: t", ":END:",
+                        SUMMARY]
+        found = (at, at + 5, at + 5)
+    start, own_end, _ = found
+    cutoff = str(today - timedelta(days=EXPIRE_DAYS))
+    own = [x for x in lines[start:own_end]
+           if not ((m := TAKE_RE.match(x)) and m["mark"] == " " and m["date"] < cutoff)]
+    expired = own_end - start - len(own)
+    lines[start:own_end] = settle(own, added, today)
+    text = "\n".join(lines)
+    if text == old:
+        print(f"issue-queue: {ORG}: unchanged")
+        return 1 if errors else 0
+    why = write_org(ORG, old, text)
+    if why:
+        print(f"issue-queue: {ORG}: not written, {why}")
+        return 1
+    state.update({i["html_url"]: str(today) for i in new})
+    save(STATE, state)
+    if new:
+        notify("issue-queue", f"{len(new)} new issue{'s' if len(new) != 1 else ''} to look at")
+    print(f"issue-queue: {ORG}: {len(new)} new, {expired} expired")
+    return 1 if errors else 0
+
+
+def new_slug(title, repo, taken):
+    """2 to 5 words of the title, joined by hyphens, not in `taken`; None if
+    every choice is taken. A title with fewer than 2 usable words borrows
+    words from the repo name."""
+    words = [w for w in re.findall(r"[a-z0-9]+", title.lower().replace("'", "").replace("’", ""))
+             if len(w) > 1 and w not in STOP and not any(c.isdigit() for c in w)]
+    words = list(dict.fromkeys(words))[:8]
+    for extra in (re.findall(r"[a-z]+", repo.split("/")[1].lower()), ["issue"]):
+        if len(words) < 2:
+            words = list(dict.fromkeys(words + extra))
+    for n in (4, 3, 5, 2):
+        for choice in itertools.combinations(words, n):
+            slug = "-".join(choice)
+            if slug not in taken:
+                return slug
+    return None
+
+
+def take():
+    today = date.today()
+    try:
+        old = open(ORG).read()
+    except OSError:
+        return 0
+    if not TICKED_RE.search(old):
+        return 0
+    lines = old.split("\n")
+    try:
+        found = find_queue(lines)
+    except ValueError as e:
+        print(f"issue-queue: cannot use {ORG}: {e}")
+        return 1
+    if not found:
+        return 0
+    start, own_end, end = found
+    stars = HEAD_RE.match(lines[start]).group(1)
+    _, slugs = scan(dict.fromkeys(SCANNED + [ORG]))
+    entries, done, failed = [], set(), 0
+    for i in range(start + 1, own_end):
+        if not TICKED_RE.match(lines[i]):
+            continue
+        m = TAKE_RE.match(lines[i])
+        issue = m and ISSUE_RE.search(m["url"])
+        slug = issue and new_slug(m["title"], issue.group(1), slugs)
+        if not slug:
+            print(f"issue-queue: cannot take {lines[i].strip()}")
+            failed += 1
+            continue
+        slugs.add(slug)
+        done.add(i)
+        url, tag = m["url"], re.sub(r"[^a-z0-9_]", "", issue.group(1).split("/")[1].lower())
+        entries += [f"{stars} TODO [[{url}][Issue #{issue.group(2)}]] - {m['title']} :{tag}:",
+                    ":PROPERTIES:", f":SLUG: {slug}", f":ISSUE: {url}", ":END:",
+                    f"Proposed by issue-queue on {m['date']}.", "",
+                    f"NEXT: run /assess-issue {url}", "", f"{stars}* Context", "Done:", ""]
+        print(f"issue-queue: took {issue.group(1)}#{issue.group(2)} as {slug}")
+    if not done:
+        return 1 if failed else 0
+    own = [x for k, x in enumerate(lines[start:own_end], start) if k not in done]
+    lines[start:end] = settle(own, [], today) + lines[own_end:end] + entries
+    why = write_org(ORG, old, "\n".join(lines))
+    if why:
+        print(f"issue-queue: {ORG}: not written, {why}")
+        return 1
+    return 1 if failed else 0
+
+
+def main(argv):
+    if argv == ["--take"]:
+        return take()
+    if set(argv) <= {"--propose", "--apply"} and len(set(argv)) == len(argv):
+        return propose("--apply" in argv)
+    print(__doc__.split("\n\n")[1])
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
