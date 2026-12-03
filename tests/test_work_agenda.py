@@ -35,63 +35,99 @@ def run_emacs(body):
     return result.stdout
 
 
-def stamp(day, hhmm):
-    return f"{day:%Y-%m-%d %a} {hhmm}"
-
-
 AGENDA = """
 (require 'org)
 (require 'org-agenda)
-(require 'org-clock)
 (dolist (name '("(defun ao/entry-next-action" "(defun ao/agenda-skip-unless-next"
-                "(defun ao/agenda-insert-next-actions"))
+                "(defun ao/agenda-skip-for-pickup" "(defun ao/agenda-skip-unless-stuck"
+                "(defun ao/agenda-skip-unless-under" "(defun ao/agenda-insert-next-actions"))
   (eval (test/read-form name) t))
 (defvar my-org-work-files '("{work}"))
-(let ((command (eval (list '\\` (test/read-form "(\\"w\\" \\"Work\\"")) t)))
+(let ((command (eval (list '\\` (test/read-form "(\\"{key}\\" \\"")) t)))
   (setq org-agenda-files '("{personal}" "{work}")
         org-agenda-custom-commands (list command))
-  (org-agenda nil "w")
+  (org-agenda nil "{key}")
   (princ (with-current-buffer org-agenda-buffer-name
            (buffer-substring-no-properties (point-min) (point-max)))))
 """
 
 
-def test_work_view_shows_only_work_files(tmp_path):
+def write_files(tmp_path):
     today = date.today()
     work = tmp_path / "work.org"
     work.write_text(
-        "#+TODO: TODO ONGOING | DONE\n"
+        "#+TODO: TODO ONGOING WAITING PAUSED | DONE CANCELLED\n"
+        "* Inbox\n"
+        "** TODO Fresh capture\n"
         "* Client\n"
+        ":PROPERTIES:\n:CATEGORY: ClientCo\n:END:\n"
         "** ONGOING Billable task\n"
-        ":LOGBOOK:\n"
-        f"CLOCK: [{stamp(today, '09:00')}]--[{stamp(today, '10:30')}] =>  1:30\n"
-        ":END:\n"
         "NEXT: write the report.\n"
         "** TODO Due soon\n"
         f"DEADLINE: <{today + timedelta(days=3):%Y-%m-%d %a}>\n"
         "** TODO No next line\n"
+        "** WAITING Answer from the client\n"
+        "NEXT: ping on Monday.\n"
+        "** PAUSED Someday idea\n"
+        "NEXT: hidden while paused.\n"
+        "** DONE Old work\n"
+        f"CLOSED: [{today - timedelta(days=40):%Y-%m-%d %a}]\n"
+        "** DONE Recent work\n"
+        f"CLOSED: [{today - timedelta(days=3):%Y-%m-%d %a}]\n"
     )
     personal = tmp_path / "personal.org"
     personal.write_text(
-        "* TODO Personal task\n"
-        ":LOGBOOK:\n"
-        f"CLOCK: [{stamp(today, '11:00')}]--[{stamp(today, '12:00')}] =>  1:00\n"
-        ":END:\n"
+        "#+TODO: TODO ONGOING WAITING PAUSED | DONE CANCELLED\n"
+        "* Home\n"
+        "** TODO Personal task\n"
         "NEXT: not billable.\n"
+        "** TODO Forgotten personal task\n"
     )
-    out = run_emacs(AGENDA.format(work=work, personal=personal))
+    return work, personal
 
+
+def agenda(tmp_path, key):
+    work, personal = write_files(tmp_path)
+    return run_emacs(AGENDA.format(work=work, personal=personal, key=key))
+
+
+def test_work_view_shows_only_work_files(tmp_path):
+    out = agenda(tmp_path, "w")
     today_block, rest = out.split("Next 14 days", 1)
     upcoming, pickup = rest.split("Pick up", 1)
-    assert "Billable task" in today_block
-    assert "Clocked:" in today_block and "(1:30)" in today_block
-    assert "*Total time*" in today_block and "*1:30*" in today_block
     assert "Due soon" in upcoming
-    assert "Billable task" in pickup
+    assert "ClientCo" in pickup and "Billable task" in pickup
     assert "NEXT: write the report." in pickup
     assert "No next line" not in pickup
+    assert "Someday idea" not in pickup
     assert "Personal task" not in out
-    assert "not billable" not in out
+
+
+def test_pickup_hides_paused_and_shows_category(tmp_path):
+    out = agenda(tmp_path, "p")
+    lines = out.splitlines()
+    billable = next(l for l in lines if "Billable task" in l)
+    personal = next(l for l in lines if "Personal task" in l)
+    assert billable.split()[0] == "ClientCo"
+    assert personal.split()[0] == "personal"
+    assert "Someday idea" not in out
+    assert "Forgotten personal task" not in out
+
+
+def test_weekly_review_blocks(tmp_path):
+    out = agenda(tmp_path, "r")
+    inbox, rest = out.split("Stuck:", 1)
+    stuck, rest = rest.split("Waiting", 1)
+    waiting, rest = rest.split("Next 14 days", 1)
+    upcoming, archive = rest.split("Archive:", 1)
+    assert "Fresh capture" in inbox and "Billable task" not in inbox
+    assert "No next line" in stuck and "Forgotten personal task" in stuck
+    assert "Fresh capture" in stuck  # undated inbox entries are stuck too
+    for name in ("Billable task", "Due soon", "Someday idea", "Old work"):
+        assert name not in stuck
+    assert "Answer from the client" in waiting
+    assert "Due soon" in upcoming
+    assert "Old work" in archive and "Recent work" not in archive
 
 
 APPT = """

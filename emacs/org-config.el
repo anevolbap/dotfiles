@@ -176,22 +176,22 @@ They join the agenda files, and the Work agenda command reads only these.")
        (org-agenda-overriding-header "Claude sessions")))
      ;; Open entries with a NEXT: line in their body, grouped by parent heading
      ;; (the project in projects.org), with the NEXT: text shown under each one.
+     ;; PAUSED means "someday": it stays in the file but not in this view.
+     ;; The category column tells work (CATEGORY property) from personal and
+     ;; OSS entries (file name) when two files share a parent heading name.
      ("p" "Pick up (entries with a NEXT: line)"
       alltodo ""
-      ((org-agenda-skip-function #'ao/agenda-skip-unless-next)
+      ((org-agenda-skip-function #'ao/agenda-skip-for-pickup)
        (org-super-agenda-groups '((:auto-parent t)))
-       (org-agenda-prefix-format '((todo . "  ")))
+       (org-agenda-prefix-format '((todo . "  %-10c")))
        (org-agenda-finalize-hook '(ao/agenda-insert-next-actions))
        (org-agenda-overriding-header "Pick up")))
-     ;; Billable work, from `my-org-work-files' only: today with the time
-     ;; clocked and a clock report, the next 14 days of deadlines and
-     ;; scheduled items, and the open entries with a NEXT: line.
+     ;; Billable work, from `my-org-work-files' only: today, the next 14
+     ;; days of deadlines and scheduled items, and the open entries with a
+     ;; NEXT: line. Time goes to Toggl, not to org clocks.
      ("w" "Work"
       ((agenda "" ((org-agenda-span 1)
                    (org-agenda-format-date "%A %-e %B %Y")
-                   (org-agenda-show-log t)
-                   (org-agenda-log-mode-items '(clock))
-                   (org-agenda-clockreport-mode t)
                    (org-agenda-overriding-header "\nWork today\n")))
        (agenda "" ((org-agenda-span 14)
                    (org-agenda-start-day "+1d")
@@ -201,12 +201,36 @@ They join the agenda files, and the Work agenda command reads only these.")
                    (org-agenda-entry-types '(:deadline :scheduled))
                    (org-agenda-time-grid nil)
                    (org-agenda-overriding-header "\nNext 14 days\n")))
-       (alltodo "" ((org-agenda-skip-function #'ao/agenda-skip-unless-next)
-                    (org-agenda-prefix-format '((todo . "  ")))
+       (alltodo "" ((org-agenda-skip-function #'ao/agenda-skip-for-pickup)
+                    (org-agenda-prefix-format '((todo . "  %-10c")))
                     (org-agenda-overriding-header "\nPick up\n"))))
       ((org-agenda-files ',my-org-work-files)
-       (org-agenda-clockreport-parameter-plist '(:link t :maxlevel 3 :fileskip0 t))
        (org-agenda-finalize-hook '(ao/agenda-insert-next-actions))))
+     ;; Weekly review over every agenda file, work included: the two capture
+     ;; inboxes, open entries with no NEXT: line and no date (stuck, so they
+     ;; show nowhere else), WAITING entries, the next 14 days, and entries
+     ;; closed over 30 days ago (mark with m, archive with B $).
+     ("r" "Weekly review"
+      ((alltodo "" ((org-agenda-skip-function
+                     '(ao/agenda-skip-unless-under '("Tasks to be reviewed" "Inbox")))
+                    (org-agenda-prefix-format '((todo . "  %-10c")))
+                    (org-agenda-overriding-header "\nInboxes: refile, date or drop\n")))
+       (alltodo "" ((org-agenda-skip-function #'ao/agenda-skip-unless-stuck)
+                    (org-agenda-prefix-format '((todo . "  %-10c")))
+                    (org-agenda-overriding-header "\nStuck: add a NEXT: line, PAUSE or cancel\n")))
+       (todo "WAITING" ((org-agenda-prefix-format '((todo . "  %-10c")))
+                        (org-agenda-overriding-header "\nWaiting\n")))
+       (agenda "" ((org-agenda-span 14)
+                   (org-agenda-start-on-weekday nil)
+                   (org-agenda-show-all-dates nil)
+                   (org-deadline-warning-days 0)
+                   (org-agenda-entry-types '(:deadline :scheduled))
+                   (org-agenda-time-grid nil)
+                   (org-agenda-overriding-header "\nNext 14 days\n")))
+       (tags "CLOSED<\"<-30d>\"/DONE|MERGED|CANCELLED"
+             ((org-agenda-prefix-format '((tags . "  %-10c")))
+              (org-agenda-overriding-header "\nArchive: closed over 30 days ago\n"))))
+      ((org-agenda-finalize-hook '(ao/agenda-insert-next-actions))))
      ("A" "Daily agenda and top priority tasks"
       ((agenda "" ((org-agenda-span 1)
                    (org-deadline-warning-days 0)
@@ -392,6 +416,30 @@ Returns +1, -1 or nil as `org-agenda-cmp-user-defined' requires."
 (defun ao/agenda-skip-unless-next ()
   "Skip agenda entries whose body has no NEXT: line."
   (unless (ao/entry-next-action (point))
+    (save-excursion (outline-next-heading) (point))))
+
+(declare-function org-agenda-skip-entry-if "org-agenda")
+(declare-function org-up-heading-safe "org")
+
+(defun ao/agenda-skip-for-pickup ()
+  "Skip PAUSED entries and entries whose body has no NEXT: line."
+  (or (org-agenda-skip-entry-if 'todo '("PAUSED"))
+      (ao/agenda-skip-unless-next)))
+
+(defun ao/agenda-skip-unless-stuck ()
+  "Keep only stuck entries: not PAUSED, no NEXT: line, no date.
+A SCHEDULED, DEADLINE or active timestamp already puts an entry in the
+agenda, so a dated entry is not stuck."
+  (or (org-agenda-skip-entry-if 'todo '("PAUSED"))
+      (org-agenda-skip-entry-if 'scheduled 'deadline 'timestamp)
+      (when (ao/entry-next-action (point))
+        (save-excursion (outline-next-heading) (point)))))
+
+(defun ao/agenda-skip-unless-under (titles)
+  "Skip agenda entries whose parent heading is not one of TITLES."
+  (unless (save-excursion
+            (and (org-up-heading-safe)
+                 (member (org-get-heading t t t t) titles)))
     (save-excursion (outline-next-heading) (point))))
 
 (defun ao/agenda-insert-next-actions ()
