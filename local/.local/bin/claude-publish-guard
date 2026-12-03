@@ -422,9 +422,10 @@ def wrapped(seg, command):
     name = command_name(seg[0])
     runs_args = (name not in DATA | {"git", "gh"}
                  or name == "rg" and any(t.startswith("--pre") for t in seg))
+    reads_stdin = name in SHELLS and all(t.startswith("-") for t in seg[1:])  # echo x | sh
     found = (any(BARE_RE.fullmatch(t) for t in seg[1:])
              or runs_args and any(WORD_RE.search(t) for t in seg[1:])
-             or name in SHELLS and WORD_RE.search(command))
+             or reads_stdin and WORD_RE.search(command))
     for t in seg:
         for m in SUBST_RE.finditer(t):
             first = command_name(m.group(1))

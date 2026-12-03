@@ -397,6 +397,8 @@ def test_git_or_gh_inside_another_command_asks(own, cmd):
     "uv run pytest tests/test_gh_x.py -q",
     "ls .github",
     "git -C /tmp/x log --oneline -3",
+    "git status && python3 -m pytest tests -q",
+    "git diff && bash scripts/check.sh",
 ])
 def test_mentions_of_git_or_gh_in_text_pass(own, cmd):
     assert verdict(run_hook(cmd, own)) == "pass", cmd
