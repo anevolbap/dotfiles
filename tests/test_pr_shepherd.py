@@ -948,3 +948,15 @@ def test_poll_retries_a_skipped_decision_once(env):
     env.run()
     env.run("--decisions")
     assert len(env.calls()) == 1
+
+
+def test_paused_entry_gets_no_decision_run(env):
+    env.org.write_text(env.org.read_text().replace("** ONGOING [[", "** PAUSED [[", 1))
+    tick(env, "- [X] decide: rename x (recommended: keep)")
+    assert "the entry is PAUSED" in env.run("--decisions")
+    env.run()
+    assert env.calls() == []
+    [line] = notifications(env)
+    assert line == "pr-shepherd: reject-duplicate-dates run skipped: the entry is PAUSED"
+    env.org.write_text(env.org.read_text().replace("** PAUSED [[", "** ONGOING [[", 1))
+    assert "decided reject-duplicate-dates" in env.run("--decisions")

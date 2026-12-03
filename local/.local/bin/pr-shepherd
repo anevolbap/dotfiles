@@ -90,7 +90,8 @@ A run:
 Ticked decisions: a run may leave `- [ ] decide: <question> (recommended:
 <option>)` lines in an entry. Ticking one and saving the org file starts
 `--decisions` (pr-shepherd-decisions.path), which runs each entry that has
-ticked decide: or approve: lines. Each poll does the same with the slots it
+ticked decide: or approve: lines; a PAUSED entry gets a notification instead,
+and its lines run once it resumes. Each poll does the same with the slots it
 has left, so a decision skipped because the org file was unsaved or the lock
 was held runs without another save. A skipped decision run notifies once per
 reason for the same ticked lines. A ticked decide: means the recommended
@@ -613,12 +614,14 @@ def decisions(slots=None):
         if tried == ticked:
             print(f"skip {slug}: a run already handled these ticked lines; change them to retry")
             continue
-        held = ("no run left in this poll" if slots is not None and n_runs >= slots
+        held = ("" if entry["paused"]
+                else "no run left in this poll" if slots is not None and n_runs >= slots
                 else "daily cost cap reached" if over_cap() else "")
         if held:
             print(f"skip {slug}: {held}, the next poll tries again")
             continue
-        status, msg = run_entry(entry, "ticked decisions", ticked=ticked)
+        status, msg = (("skipped", "the entry is PAUSED") if entry["paused"]
+                       else run_entry(entry, "ticked decisions", ticked=ticked))
         if status != "skipped":
             n_runs += 1
             print(f"{'decided' if status == 'ok' else 'decision run failed'} {slug}: {msg}")

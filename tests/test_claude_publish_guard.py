@@ -97,7 +97,8 @@ def test_push_by_url_with_credential_helper(own, oss):
     blocked = f"git -C {oss} {helper} push {UPSTREAM} feat"
     allowed = f"git -C {oss} {helper} push https://github.com/anevolbap/GadgetPy.git feat"
     assert verdict(run_hook(blocked, own)) == "block"
-    assert verdict(run_hook(allowed, own)) == "pass"
+    # -c credential.helper runs a command: only user.*, color.* and advice.* pass.
+    assert verdict(run_hook(allowed, own)) == "ask"
 
 
 def test_cd_prefix_is_followed(own, oss):
@@ -459,3 +460,56 @@ def test_gh_repo_flag_in_any_place_and_aliases_ask(own, cmd):
 def test_a_block_wins_over_an_earlier_ask(oss):
     cmd = "gh pr comment 1 -R example-org/GadgetPy --body x; git push upstream feat"
     assert verdict(run_hook(cmd, oss)) == "block"
+
+
+# Only known reads pass
+
+
+@pytest.mark.parametrize("cmd", [
+    "gh repo delete anevolbap/dotfiles --yes",
+    "gh workflow run test.yml -R example-org/widget-kit",
+    "gh pr update-branch 3477 -R example-org/widget-kit",
+    "gh pr checkout 12",
+    "gh run download 5",
+    "gh auth token",
+    "gh label create bug -R anevolbap/mobel",
+    "gh secret set TOKEN -R anevolbap/mobel",
+    "git rebase --exec 'gh pr merge 3477' main",
+    "git rebase -x make main",
+    "git rebase --exec=make main",
+    "git bisect run make",
+    "git submodule foreach 'git push'",
+    "git filter-branch --tree-filter true HEAD",
+    "git filter-repo --path x",
+    "git -c core.hooksPath=/tmp status",
+    "git -c protocol.allow=always fetch",
+    "git config core.hooksPath /tmp",
+    "git config --global alias.p x",
+    "git config --unset user.name",
+    "git config user.name x",
+])
+def test_anything_not_a_known_read_asks(own, cmd):
+    assert verdict(run_hook(cmd, own)) == "ask", cmd
+    assert verdict(run_hook(cmd, own, run_env())) == "block", cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "gh pr diff 3",
+    "gh pr status",
+    "gh issue view 4 -R example-org/GadgetPy",
+    "gh repo view example-org/GadgetPy",
+    "gh run view 5 --log-failed",
+    "gh run watch 5",
+    "gh workflow list",
+    "gh release view v1",
+    "gh label list",
+    "gh search prs --author anevolbap",
+    "gh auth status",
+    "git config --get user.email",
+    "git config --list --show-origin",
+    "git config -l",
+    "git -c user.name=x -c color.ui=never -c advice.detachedHead=false log -1",
+    "git rebase main",
+])
+def test_known_reads_pass(own, cmd):
+    assert verdict(run_hook(cmd, own, run_env())) == "pass", cmd

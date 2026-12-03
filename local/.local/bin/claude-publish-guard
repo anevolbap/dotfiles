@@ -34,14 +34,20 @@ Deny by default. These ask, even in my own repositories:
   backticks, or on a later line. echo, printf, cat, grep, rg and jq do not
   run their arguments, so text in them passes; so does text in a git or gh
   command, such as a commit message or a comment body.
+- a gh command that is not a known read (pr view/list/diff/checks/status,
+  issue view/list/status, repo view, run view/list/watch, workflow
+  view/list, release view/list, label list, search, auth status, gh api
+  reads) and not one of GH_WRITES above: repo delete, workflow run, pr
+  update-branch, aliases, extensions and the rest.
 - a gh api call with a flag, method or argument it does not know; gh api
   graphql with a mutation or with a query it cannot read (from a file or
   --input). gh api flags are read in every form gh accepts (-XPUT, -X=PUT,
   --method=PUT, -fk=v, --field=k=v, --input=f, -H x), and so is -R
   (-Rowner/repo, -R=owner/repo, or before the subcommand).
-- a gh command it does not know, such as an alias or an extension.
-- git -c, --config-env or GIT_CONFIG_* that set alias.*, remote.*, url.* or
-  include*; a git alias; git push with --delete, -d, --mirror, --prune,
+- git -c or --config-env for anything but user.*, color.* and advice.*;
+  GIT_CONFIG_*; git config other than --get, --get-all, --get-regexp and
+  --list; a git alias; rebase --exec, bisect run, submodule foreach,
+  filter-branch, filter-repo; git push with --delete, -d, --mirror, --prune,
   --force*, -f, --receive-pack, --exec, or a +refspec or :refspec.
 
 When PR_SHEPHERD_RUN is set (an unattended pr-shepherd run), every ask
@@ -71,14 +77,19 @@ PR_WRITE_RE = re.compile(
     r"/?repos/([^/]+/[^/]+)/(?:pulls/(\d+)/(comments/\d+/replies|requested_reviewers)"
     r"|issues/(\d+)/(comments)|pulls/(\d+)())")
 
-# Top-level gh commands; anything else is an alias or an extension.
-GH_COMMANDS = {
-    "agent-task", "alias", "api", "attestation", "auth", "browse", "cache", "co", "codespace",
-    "cs", "completion", "config", "copilot", "extension", "ext", "gist", "gpg-key", "help",
-    "issue", "label", "org", "pr", "preview", "project", "release", "repo", "ruleset", "rs",
-    "run", "search", "secret", "ssh-key", "status", "variable", "workflow", "version",
-    "--version", "--help", "-h",
+# gh commands known to only read. Any other gh command, subcommand, alias or
+# extension that is not in GH_WRITES asks, even in my repositories.
+GH_READS = {
+    "pr": {"view", "list", "diff", "checks", "status"},
+    "issue": {"view", "list", "status"},
+    "repo": {"view"},
+    "run": {"view", "list", "watch"},
+    "workflow": {"view", "list"},
+    "release": {"view", "list"},
+    "label": {"list"},
+    "auth": {"status"},
 }
+GH_READ_ALL = {"search", "help", "version", "--version", "--help", "-h"}
 # gh api flags (gh api --help), by long name.
 API_SHORT = {"-X": "--method", "-f": "--raw-field", "-F": "--field", "-H": "--header",
              "-q": "--jq", "-t": "--template", "-p": "--preview", "-i": "--include"}
@@ -90,8 +101,12 @@ METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"}
 # git global options that take the next word as their value.
 GIT_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env",
                      "--super-prefix"}
-# Config that can change what git runs or where it pushes.
-RISKY_CONFIG = ("alias.", "remote.", "url.", "include")
+# The only config a command line may set: the rest (core.hooksPath,
+# credential.helper, alias.*, remote.*, url.*, ...) can change what git runs
+# or where it pushes.
+SAFE_CONFIG = ("user.", "color.", "advice.")
+# git config actions that only read.
+CONFIG_READS = {"--get", "--get-all", "--get-regexp", "--list", "-l"}
 # git push options that delete, overwrite or run a command. git accepts any
 # unambiguous prefix (--del), so prefixes count too.
 RISKY_PUSH = ("delete", "mirror", "prune", "force", "force-with-lease", "force-if-includes",
@@ -214,9 +229,26 @@ def check_push(cwd, args):
     return None
 
 
+def runs_commands(sub, args):
+    """Why `git <sub> <args>` runs commands or changes config, or ''."""
+    if sub in ("filter-branch", "filter-repo"):
+        return f"git {sub} rewrites history and runs filters"
+    for a in args if sub == "rebase" else ():
+        name = a[2:].split("=", 1)[0]
+        if (len(name) > 1 and "exec".startswith(name) if a.startswith("--")
+                else a.startswith("-") and "x" in a):  # --ex, --exec=, -x, -ix
+            return "git rebase --exec runs a command for each commit"
+    if sub == "bisect" and "run" in args or sub == "submodule" and "foreach" in args:
+        return f"git {sub} runs a command"
+    if sub == "config" and not CONFIG_READS & set(args):
+        return "git config that writes can change what git runs or where it pushes"
+    return ""
+
+
 def check_git(cwd, args):
-    """args: the tokens after `git`. Returns ('block'|'ask', reason) or None."""
-    run_cwd, i = cwd, 0
+    """args: the tokens after `git`. Returns ('block'|'ask', reason) or None;
+    a blocked push wins over an ask for -c."""
+    run_cwd, i, config = cwd, 0, None
     while i < len(args) and args[i].startswith("-"):
         opt, value = args[i], ""
         if opt.startswith("--") and "=" in opt:
@@ -229,13 +261,19 @@ def check_git(cwd, args):
             i += 1
         if opt in ("-C", "--git-dir"):
             run_cwd = os.path.join(run_cwd, os.path.expanduser(value))
-        elif opt in ("-c", "--config-env") and value.lower().startswith(RISKY_CONFIG):
-            return "ask", (f"git {opt} {value.split('=')[0]} can change what git runs or "
-                           "where it pushes. Approve?")
+        elif opt in ("-c", "--config-env") and not value.lower().startswith(SAFE_CONFIG):
+            config = config or ("ask", f"git {opt} {value.split('=')[0]} can change what git "
+                                       "runs or where it pushes. Approve?")
     if i == len(args):
-        return None
+        return config
     if args[i] == "push":
-        return check_push(run_cwd, args[i + 1:])
+        result = check_push(run_cwd, args[i + 1:])
+        return result if result and result[0] == "block" else config or result
+    if config:
+        return config
+    reason = runs_commands(args[i], args[i + 1:])
+    if reason:
+        return "ask", f"{reason}. Approve?"
     if re.fullmatch(r"[\w-]+", args[i]) and git_out(run_cwd, "config", "--get",
                                                     f"alias.{args[i]}"):
         return "ask", f"git {args[i]} is an alias, which may run anything. Approve?"
@@ -276,13 +314,16 @@ def check_gh(cwd, args):
     """args: the tokens after `gh`. Returns an ask reason or None."""
     if not args:
         return None
-    if args[0] not in GH_COMMANDS:
-        return f"gh {args[0]} is not a gh command (an alias or an extension?). Approve?"
     if args[0] == "api":
         return check_gh_api(cwd, args[1:])
-    sub = next((a for a in split_repo(args[1:])[1] if not a.startswith("-")), None)
-    if sub not in GH_WRITES.get(args[0], ()):
+    if args[0] in GH_READ_ALL:
         return None
+    sub = next((a for a in split_repo(args[1:])[1] if not a.startswith("-")), None)
+    if sub in GH_READS.get(args[0], ()):
+        return None
+    if sub not in GH_WRITES.get(args[0], ()):
+        return (f"gh {args[0]} {sub or ''} is not a read it knows, so it counts as a write. "
+                "Approve?")
     if [args[0], sub] == ["pr", "ready"]:
         rest = list(args[1:])
         rest.remove("ready")
