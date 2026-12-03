@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""session-gc: archive Claude Code sessions whose work is closed or whose worktree is gone.
+
+    session-gc [--apply]
+
+Dry run by default: print what would happen and change nothing. --apply acts.
+Claude Code deletes sessions only after cleanupPeriodDays (365 here), so this
+script is the cleanup. wt-gc.service runs it after wt-gc.
+
+A session is <config>/projects/<dir>/<id>.jsonl plus an optional <id>/ folder
+next to it (subagents, title), for each config in ~/.claude and ~/.claude-work.
+<dir> is the path the session started in, with every character that is not a
+letter or digit turned into "-".
+
+What gets archived:
+- sessions named in :SESSION: (ids split by spaces or commas) of a closed
+  entry (DONE, MERGED, CANCELLED) in projects.org or work.org, found in any
+  config. The archive is named after the entry's :SLUG:, or its title when it
+  has none;
+- every session in the folder of a git worktree that is gone: <dir> holds
+  "--claude-worktrees-", starts with the encoded path of a clone found under
+  WT_GC_GLOBS (the wt-gc setting), and is not the encoded path of a live
+  worktree of that clone (`git worktree list`) or of a folder inside one. The
+  archive is named after the folder. A folder whose clone was not found is
+  kept, since there is no way to tell if its worktree is gone.
+Never archived:
+- a session named in :SESSION: of any entry that is not closed (TODO, ONGOING,
+  PAUSED, WAITING and the rest), even when another entry is closed;
+- a session whose .jsonl changed less than SESSION_GC_IDLE_DAYS days ago
+  (default 7), which also covers a session still open in a terminal;
+- anything, when an org file cannot be read: the run stops with an error.
+
+An archive is <config>/session-archive/<YYYY-MM-DD>-<label>.tar.gz, with paths
+relative to <config>/projects. It is written under a temporary name, read back
+to check that it lists every file with the same size, and renamed. Only then
+are the session files deleted. A project folder left empty is removed; other
+files there (memory/) stay. An existing archive is never overwritten: another
+one with the same name gets -2, -3 and so on. Archives older than
+SESSION_GC_KEEP_DAYS days (default 90) are deleted.
+
+Output: one block per config, headed "== ~/.claude", with one line per session
+or folder, starting with its tag:
+  archive             session to archive, and the archive it goes to
+  keep open-entry     named in an entry that is not closed
+  keep recent         changed less than SESSION_GC_IDLE_DAYS days ago
+  keep worktree       folder of a live worktree
+  keep unknown-clone  folder of a worktree whose clone was not found
+  prune               archive older than SESSION_GC_KEEP_DAYS days
+  failed              archive not written or not deleted, sessions kept
+A summary ends every run; its lines start with "--" or spaces. Exit 1 when an
+org file cannot be read or an archive failed.
+
+PR_SHEPHERD_ORG_FILES (colon-separated, as in pr-shepherd), WT_GC_GLOBS and
+SESSION_GC_CONFIGS (space-separated) override the inputs (tests).
+Output goes to the journal: journalctl --user -u wt-gc
+"""
+
+import datetime
+import glob
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+from collections import Counter
+
+HOME = os.path.expanduser("~")
+CONFIGS = os.environ.get("SESSION_GC_CONFIGS", f"{HOME}/.claude {HOME}/.claude-work").split()
+ORG_FILES = os.environ.get(
+    "PR_SHEPHERD_ORG_FILES",
+    f"{HOME}/Documents/org/projects.org:{HOME}/Documents/work/org/work.org",
+).split(":")
+GLOBS = os.environ.get("WT_GC_GLOBS", "").split()
+IDLE_DAYS = float(os.environ.get("SESSION_GC_IDLE_DAYS", "7"))
+KEEP_DAYS = float(os.environ.get("SESSION_GC_KEEP_DAYS", "90"))
+DAY = 86400
+
+CLOSED = {"DONE", "MERGED", "CANCELLED"}
+MARK = "--claude-worktrees-"
+ARCHIVE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-.+\.tar\.gz$")
+
+
+def encode(path):
+    """The projects/ folder name of a session started in PATH."""
+    return re.sub(r"[^A-Za-z0-9]", "-", path)
+
+
+def short(path):
+    """PATH with $HOME shown as ~."""
+    return "~" + path[len(HOME):] if path.startswith(HOME + "/") else path
+
+
+def title_label(title):
+    """A file name label from an org heading: link text kept, tags dropped."""
+    title = re.sub(r"\s+:[\w@#%:]+:\s*$", "", title)
+    title = re.sub(r"\[\[(?:[^]]*\]\[)?([^]]*)\]\]", r"\1", title)
+    return re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:60].strip("-")
+
+
+def entries(paths):
+    """(closed, session ids, label) for each entry with a :SESSION:.
+
+    Raises OSError when a file cannot be read."""
+    found = []
+    for path in paths:
+        with open(path) as f:
+            lines = f.read().split("\n")
+        keyword, title, slug, ids = None, "", None, []
+        for line in lines + ["* end"]:
+            m = re.match(r"^\*+ (?:([A-Z]+) )?(.*)", line)
+            if m:
+                if ids:
+                    label = slug or title_label(title) or ids[0]
+                    found.append((keyword in CLOSED, ids, re.sub(r"[^A-Za-z0-9._-]", "-", label)))
+                keyword, title, slug, ids = m.group(1), m.group(2), None, []
+                continue
+            m = re.match(r"^\s*:(SLUG|SESSION):\s*(\S.*)?$", line)
+            if m and m.group(2):
+                if m.group(1) == "SESSION":
+                    ids += [i for i in re.split(r"[\s,]+", m.group(2)) if i]
+                elif slug is None:
+                    slug = m.group(2).split()[0]
+    return found
+
+
+def clones():
+    """{encoded clone path: [encoded paths of its linked worktrees]}, for the
+    clones under GLOBS. Glob matches that are not git repos are skipped."""
+    found = {}
+    for pattern in GLOBS:
+        for repo in sorted(glob.glob(pattern)):
+            r = subprocess.run(["git", "-C", repo, "worktree", "list", "--porcelain"],
+                               capture_output=True, text=True)
+            paths = [line[len("worktree "):] for line in r.stdout.split("\n")
+                     if line.startswith("worktree ")]
+            if r.returncode == 0 and paths:
+                found[encode(paths[0])] = [encode(p) for p in paths[1:]]
+    return found
+
+
+def sessions(projects):
+    """{folder: [session ids]} under PROJECTS."""
+    found = {}
+    for f in sorted(glob.glob(os.path.join(projects, "*", "*.jsonl"))):
+        found.setdefault(os.path.basename(os.path.dirname(f)), []).append(
+            os.path.basename(f)[:-len(".jsonl")])
+    return found
+
+
+def session_files(projects, items):
+    """{path relative to PROJECTS: size} of the sessions ITEMS, [(folder, id)]."""
+    files = {}
+    for folder, sid in items:
+        jsonl = os.path.join(projects, folder, f"{sid}.jsonl")
+        files[os.path.relpath(jsonl, projects)] = os.path.getsize(jsonl)
+        for root, _, names in os.walk(os.path.join(projects, folder, sid)):
+            for name in names:
+                p = os.path.join(root, name)
+                files[os.path.relpath(p, projects)] = os.path.getsize(p)
+    return files
+
+
+def write_archive(dest, projects, names):
+    """Write the files NAMES, relative to PROJECTS, to the tar.gz DEST."""
+    with tarfile.open(dest, "w:gz") as t:
+        for name in names:
+            t.add(os.path.join(projects, name), arcname=name, recursive=False)
+
+
+def archive(projects, dest, items):
+    """Archive the sessions ITEMS to DEST, check it, then delete them.
+
+    Returns an error message, or None when it worked."""
+    files = session_files(projects, items)
+    tmp = dest + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        write_archive(tmp, projects, sorted(files))
+        with tarfile.open(tmp) as t:
+            got = {m.name: m.size for m in t.getmembers() if m.isfile()}
+        if got != files:
+            os.remove(tmp)
+            return "archive does not hold every file, nothing deleted"
+        os.rename(tmp, dest)
+    except (OSError, tarfile.TarError) as e:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        return f"{e}, nothing deleted"
+    try:
+        for folder, sid in items:
+            os.remove(os.path.join(projects, folder, f"{sid}.jsonl"))
+            if os.path.isdir(os.path.join(projects, folder, sid)):
+                shutil.rmtree(os.path.join(projects, folder, sid))
+    except OSError as e:
+        return f"archived, but delete failed: {e}"
+    for folder in {folder for folder, _ in items}:
+        try:
+            os.rmdir(os.path.join(projects, folder))
+        except OSError:
+            pass  # not empty (memory/, other sessions)
+    return None
+
+
+def note(count, tag, text):
+    """Print "TAG TEXT" and count TAG."""
+    print(f"{tag:<19} {text}")
+    count[tag] += 1
+
+
+def plural(n, one, many):
+    return f"{n} {one if n == 1 else many}"
+
+
+def human(size):
+    """SIZE in bytes as 512B, 1.2MB and so on."""
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size}B" if unit == "B" else f"{size:.1f}{unit}"
+        size /= 1024
+
+
+def main(argv):
+    if any(a in ("-h", "--help") for a in argv):
+        print(__doc__)
+        return 0
+    if any(a != "--apply" for a in argv):
+        print("usage: session-gc [--apply]", file=sys.stderr)
+        return 2
+    apply = "--apply" in argv
+    try:
+        found = entries(ORG_FILES)
+    except OSError as e:
+        print(f"session-gc: cannot read org file: {e}. Nothing changed.", file=sys.stderr)
+        return 1
+    protected = {sid for closed, ids, _ in found if not closed for sid in ids}
+    live = clones()
+    now = time.time()
+    today = datetime.date.today().isoformat()
+    count = Counter()
+    n_sessions = n_archives = size = 0
+
+    for config in CONFIGS:
+        projects = os.path.join(config, "projects")
+        archive_dir = os.path.join(config, "session-archive")
+        index = sessions(projects)
+        print(f"== {short(config)}")
+
+        where = {}  # id -> folders that hold it
+        for folder, ids in index.items():
+            for sid in ids:
+                where.setdefault(sid, []).append(folder)
+        # (label, folder, id): closed entries first, then gone worktrees.
+        candidates = [(label, folder, sid) for closed, ids, label in found if closed
+                      for sid in ids for folder in where.get(sid, [])]
+        for folder in sorted(index):
+            if MARK not in folder:
+                continue
+            clone = next((c for c in live if folder.startswith(c + MARK)), None)
+            if clone is None:
+                note(count, "keep unknown-clone", folder)
+            elif any(folder == w or folder.startswith(w + "-") for w in live[clone]):
+                note(count, "keep worktree", folder)
+            else:
+                candidates += [(folder, folder, sid) for sid in index[folder]]
+
+        groups = {}  # label -> [(folder, id)]
+        seen = set()
+        for label, folder, sid in candidates:
+            if (folder, sid) in seen:
+                continue
+            seen.add((folder, sid))
+            path = os.path.join(projects, folder, sid)
+            age = now - os.path.getmtime(path + ".jsonl")
+            if sid in protected:
+                note(count, "keep open-entry", short(path))
+            elif age < IDLE_DAYS * DAY:
+                note(count, "keep recent", f"{short(path)}: changed {age / DAY:.1f} days ago")
+            else:
+                groups.setdefault(label, []).append((folder, sid))
+
+        taken = set()
+        for label, items in groups.items():
+            base, n = os.path.join(archive_dir, f"{today}-{label}"), 1
+            dest = base + ".tar.gz"
+            while dest in taken or os.path.exists(dest):
+                n += 1
+                dest = f"{base}-{n}.tar.gz"
+            taken.add(dest)
+            for folder, sid in items:
+                note(count, "archive", f"{short(os.path.join(projects, folder, sid))} -> {os.path.basename(dest)}")
+            files_size = sum(session_files(projects, items).values())
+            if apply:
+                err = archive(projects, dest, items)
+                if err:
+                    note(count, "failed", f"{short(dest)}: {err}")
+                    continue
+            n_sessions += len(items)
+            n_archives += 1
+            size += files_size
+
+        if os.path.isdir(archive_dir):
+            for name in sorted(os.listdir(archive_dir)):
+                p = os.path.join(archive_dir, name)
+                if (ARCHIVE_RE.match(name) and os.path.isfile(p)
+                        and now - os.path.getmtime(p) > KEEP_DAYS * DAY):
+                    note(count, "prune", short(p))
+                    if apply:
+                        os.remove(p)
+
+    print()
+    print("-- applied" if apply else "-- dry run: nothing changed")
+    done = (f"{plural(n_sessions, 'session', 'sessions')} in "
+            f"{plural(n_archives, 'archive', 'archives')} ({human(size)})") if n_archives else "nothing"
+    print(f"   {'archived' if apply else 'archive':<8} {done}")
+    keeps = [(f"keep {t}", t.replace("-", " ")) for t in
+             ("open-entry", "recent", "worktree", "unknown-clone")]
+    items = [f"{count[tag]} {label}" for tag, label in keeps if count[tag]]
+    if items:
+        print(f"   {'keep':<8} {sum(count[tag] for tag, _ in keeps)}: {', '.join(items)}")
+    if count["prune"]:
+        print(f"   {'pruned' if apply else 'prune':<8} {plural(count['prune'], 'archive', 'archives')}"
+              f" older than {KEEP_DAYS:g} days")
+    if count["failed"]:
+        print(f"   {'failed':<8} {plural(count['failed'], 'archive', 'archives')}, those sessions were kept")
+    if not apply and (n_archives or count["prune"]):
+        print("   run with --apply to do it")
+    return 1 if count["failed"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
