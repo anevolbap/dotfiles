@@ -12,10 +12,16 @@ import re
 import shutil
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 EX_USAGE = 64  # bad command line; 2 is taken by "critical"
 TIMEOUT = 60
+
+# Result levels.  The exit status is the worst level; skip counts as ok.
+SKIP, OK, WARN, CRIT, ERROR = -1, 0, 1, 2, 3
+LABEL = {SKIP: "skip", OK: "ok", WARN: "warn", CRIT: "CRIT", ERROR: "ERR"}
+JSON_LEVEL = {SKIP: "skip", OK: "ok", WARN: "warn", CRIT: "crit", ERROR: "error"}
 
 
 class Missing(Exception):
@@ -57,6 +63,74 @@ class Parser(argparse.ArgumentParser):
     def error(self, message):
         self.print_usage(sys.stderr)
         self.exit(EX_USAGE, f"{self.prog}: error: {message}\n")
+
+
+def check_name(fn):
+    return fn.__name__.removeprefix("check_").replace("_", "-")
+
+
+def summary(fn):
+    return fn.__doc__.strip().splitlines()[0]
+
+
+def run_check(fn, args, prog):
+    """Rows of (level, name, message, fix) for one check.  Never raises."""
+    name = check_name(fn)
+    try:
+        rows = fn(args)
+    except Missing as e:
+        return [(SKIP, name, str(e), None)]
+    except Broken as e:
+        return [(ERROR, name, str(e), f"run: {prog} --only {name}")]
+    except Exception as e:  # a bug in the doctor: report it, keep the other checks
+        return [(ERROR, name, f"{type(e).__name__}: {e}", f"run: {prog} --only {name}")]
+    if not rows:
+        return [(ERROR, name, "check returned nothing", None)]
+    return [(level, name, msg, fix) for level, msg, fix in rows]
+
+
+def worst(results):
+    return max([OK, *(r[0] for r in results)])
+
+
+def print_list(checks):
+    """--list: the full docstring of every check."""
+    for fn in checks:
+        doc = textwrap.dedent(fn.__doc__).strip().splitlines()
+        print(f"{check_name(fn)}: {doc[0]}")
+        print("\n".join(f"    {l}" if l else "" for l in doc[1:]).rstrip())
+        print()
+
+
+def names_type(checks):
+    """The argparse type of --only and --skip: a comma list of check names."""
+    def names(text):
+        known = [check_name(fn) for fn in checks]
+        picked = [n.strip() for n in text.split(",") if n.strip()]
+        unknown = [n for n in picked if n not in known]
+        if unknown or not picked:
+            raise argparse.ArgumentTypeError(
+                f"unknown check {', '.join(unknown) or repr(text)}; choose from {', '.join(known)}")
+        return picked
+    return names
+
+
+def print_rows(results, quiet):
+    for level, name, msg, fix in results:
+        if quiet and level <= OK:
+            continue
+        print(f"{LABEL[level]:<4}  {name:<9} {msg}")
+        if fix:
+            print(f"{'':16}fix: {fix}")
+
+
+def json_report(results, quiet):
+    """The report as a dict, for json.dump; a doctor may add its own keys."""
+    return {
+        "worst": JSON_LEVEL[worst(results)],
+        "checks": [{"check": name, "level": JSON_LEVEL[level], "message": msg, "fix": fix}
+                   for level, name, msg, fix in results if not (quiet and level <= OK)],
+    }
 
 
 def notify(app, summary, body, urgent=False):

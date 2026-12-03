@@ -45,22 +45,18 @@ import os
 import re
 import subprocess
 import sys
-import textwrap
 import time
 import traceback
 from pathlib import Path
 
 try:
     import doctorlib
-    from doctorlib import Broken, Missing, Parser, run
+    from doctorlib import (CRIT, ERROR, LABEL, OK, SKIP, WARN, Broken, Missing, Parser,
+                           check_name, run)
 except ImportError as e:  # exit 3: "could not run", not 1, which the timer counts as ok
     print(f"storage-doctor: cannot import doctorlib ({e}); run make local", file=sys.stderr)
     sys.exit(3)
 
-# Result levels.  The exit status is the worst level; skip counts as ok.
-SKIP, OK, WARN, CRIT, ERROR = -1, 0, 1, 2, 3
-LABEL = {SKIP: "skip", OK: "ok", WARN: "warn", CRIT: "CRIT", ERROR: "ERR"}
-JSON_LEVEL = {SKIP: "skip", OK: "ok", WARN: "warn", CRIT: "crit", ERROR: "error"}
 MB = 1024 ** 2
 
 
@@ -351,26 +347,6 @@ CHECKS = [check_space, check_upgrade, check_dpkg, check_apt_cache, check_journal
           check_kernels, check_tmp, check_docker, check_caches]
 
 
-def check_name(fn):
-    return fn.__name__.removeprefix("check_").replace("_", "-")
-
-
-def run_check(fn, args):
-    """Rows of (level, name, message, fix) for one check.  Never raises."""
-    name = check_name(fn)
-    try:
-        rows = fn(args)
-    except Missing as e:
-        return [(SKIP, name, str(e), None)]
-    except Broken as e:
-        return [(ERROR, name, str(e), f"run: storage-doctor --only {name}")]
-    except Exception as e:  # a bug in this script: report it, keep the other checks
-        return [(ERROR, name, f"{type(e).__name__}: {e}", f"run: storage-doctor --only {name}")]
-    if not rows:
-        return [(ERROR, name, "check returned nothing", None)]
-    return [(level, name, msg, fix) for level, msg, fix in rows]
-
-
 DPKG_INFO = "/var/lib/dpkg/info"
 MIN_AGE_DAYS = 30
 
@@ -438,39 +414,16 @@ def percent(text):
     return n
 
 
-def summary(fn):
-    return fn.__doc__.strip().splitlines()[0]
-
-
-def print_list():
-    """--list: the full docstring of every check."""
-    for fn in CHECKS:
-        doc = textwrap.dedent(fn.__doc__).strip().splitlines()
-        print(f"{check_name(fn)}: {doc[0]}")
-        print("\n".join(f"    {l}" if l else "" for l in doc[1:]).rstrip())
-        print()
-
-
-def names(text):
-    known = [check_name(fn) for fn in CHECKS]
-    picked = [n.strip() for n in text.split(",") if n.strip()]
-    unknown = [n for n in picked if n not in known]
-    if unknown or not picked:
-        raise argparse.ArgumentTypeError(
-            f"unknown check {', '.join(unknown) or repr(text)}; choose from {', '.join(known)}")
-    return picked
-
-
 def main():
-    checks = "\n".join(f"  {check_name(fn):<10} {summary(fn)}" for fn in CHECKS)
+    checks = "\n".join(f"  {check_name(fn):<10} {doctorlib.summary(fn)}" for fn in CHECKS)
     ap = Parser(description=__doc__, epilog=EPILOG.format(checks=checks),
                 formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--list", action="store_true",
                     help="explain every check (what, why, thresholds) and exit")
     pick = ap.add_mutually_exclusive_group()
-    pick.add_argument("--only", type=names, metavar="CHECKS",
+    pick.add_argument("--only", type=doctorlib.names_type(CHECKS), metavar="CHECKS",
                       help="run only these checks, comma separated (e.g. space,upgrade)")
-    pick.add_argument("--skip", type=names, metavar="CHECKS",
+    pick.add_argument("--skip", type=doctorlib.names_type(CHECKS), metavar="CHECKS",
                       help="run all checks except these, comma separated")
     ap.add_argument("-q", "--quiet", action="store_true",
                     help="print only warnings, critical results and errors")
@@ -495,7 +448,7 @@ def main():
     if args.warn >= args.crit:
         ap.error(f"--warn ({args.warn}) must be lower than --crit ({args.crit})")
     if args.list:
-        print_list()
+        doctorlib.print_list(CHECKS)
         return
     if args.agent and args.notify:
         ap.error("--agent and --notify do not go together")
@@ -532,7 +485,7 @@ def agent(selected, args):
 
 def report(selected, args):
     """Run the checks, print them, notify; return the worst level."""
-    results = [row for fn in selected for row in run_check(fn, args)]
+    results = [row for fn in selected for row in doctorlib.run_check(fn, args, "storage-doctor")]
     packages = None
     if args.packages:
         try:
@@ -543,7 +496,7 @@ def report(selected, args):
         print_json(results, packages, args.quiet)
     else:
         print_text(results, packages, args.quiet)
-    worst = max([OK, *(r[0] for r in results)])
+    worst = doctorlib.worst(results)
     if args.notify and worst > OK:
         bad = [r for r in results if r[0] > OK]
         doctorlib.notify("storage-doctor", "Disk space",
@@ -552,12 +505,7 @@ def report(selected, args):
 
 
 def print_text(results, packages, quiet):
-    for level, name, msg, fix in results:
-        if quiet and level <= OK:
-            continue
-        print(f"{LABEL[level]:<4}  {name:<9} {msg}")
-        if fix:
-            print(f"{'':16}fix: {fix}")
+    doctorlib.print_rows(results, quiet)
     if isinstance(packages, str):
         print(f"\n{LABEL[SKIP]:<4}  packages  {packages}")
     elif packages:
@@ -566,11 +514,7 @@ def print_text(results, packages, quiet):
 
 def print_json(results, packages, quiet):
     """One JSON object on stdout and nothing else (errors go to stderr)."""
-    out = {
-        "worst": JSON_LEVEL[max([OK, *(r[0] for r in results)])],
-        "checks": [{"check": name, "level": JSON_LEVEL[level], "message": msg, "fix": fix}
-                   for level, name, msg, fix in results if not (quiet and level <= OK)],
-    }
+    out = doctorlib.json_report(results, quiet)
     if isinstance(packages, str):
         out["packages"] = {"skipped": packages}
     elif packages:
