@@ -10,9 +10,10 @@ issue-queue: propose open-source issues to take, as tick lines in an org entry.
 ISSUE_QUEUE_REPOS. It keeps an issue I opened, or one with a label in
 ISSUE_QUEUE_LABELS (any letter case). It drops an issue that an open pull
 request references (a cross-referenced event in its timeline), one whose URL
-is in a :ISSUE: or :PR: of any entry, open or closed, in the files of
-PR_SHEPHERD_ORG_FILES, and one proposed before (the state file, or a line
-already in the queue). My issues come first, then the most recently updated,
+(also with a trailing /, a #fragment or in a link) or owner/repo#N form
+appears anywhere in the files of PR_SHEPHERD_ORG_FILES or in
+ISSUE_QUEUE_ORG, queue lines included, and one proposed before (the state
+file). My issues come first, then the most recently updated,
 up to ISSUE_QUEUE_MAX per run. Timelines are fetched only for the issues it
 gets to.
 
@@ -83,6 +84,7 @@ NEXT = "NEXT: tick the issues you want to take"
 MARK_RE = re.compile(r"^\s*:ISSUE_QUEUE:\s+t\s*$")
 HEAD_RE = re.compile(r"^(\*+) ")
 ISSUE_RE = re.compile(r"github\.com/([^/\s\]]+/[^/\s\]]+)/(?:issues|pull)/(\d+)")
+REF_RE = re.compile(r"(?<![\w./-])([\w.-]+/[\w.-]+)#(\d+)")  # owner/repo#N, not a/b/c#N
 BOX_RE = re.compile(r"^\s*- \[[ xX]\] ")
 OPEN_RE = re.compile(r"^\s*- \[ \] ")
 TICKED_RE = re.compile(r"^\s*- \[[xX]\] decide: take ", re.M)
@@ -112,15 +114,15 @@ def key(repo, number):
 
 
 def scan(paths):
-    """The issue keys of every :ISSUE: and :PR:, and every :SLUG:, in `paths`."""
+    """The issue keys of every GitHub issue or PR URL and every owner/repo#N
+    anywhere in `paths`, and every :SLUG:."""
     tracked, slugs = set(), set()
     for path in paths:
         try:
             text = open(path).read()
         except OSError:
             continue
-        for value in re.findall(r"^\s*:(?:ISSUE|PR):(.*)$", text, re.M):
-            tracked |= {key(*m) for m in ISSUE_RE.findall(value)}
+        tracked |= {key(*m) for m in ISSUE_RE.findall(text) + REF_RE.findall(text)}
         slugs |= set(re.findall(r"^\s*:SLUG:\s*(\S+)", text, re.M))
     return tracked, slugs
 
@@ -287,8 +289,7 @@ def propose(apply):
         return 1
     tracked, _ = scan(dict.fromkeys(SCANNED + [ORG]))
     state = load(STATE)
-    queued = "\n".join(lines[found[0]:found[2]]) if found else ""
-    seen = tracked | {key(*m) for m in ISSUE_RE.findall("\n".join(state) + "\n" + queued)}
+    seen = tracked | {key(*m) for m in ISSUE_RE.findall("\n".join(state))}
     try:
         me = gh("user", ".login")[0]
     except (RuntimeError, IndexError, subprocess.SubprocessError) as e:

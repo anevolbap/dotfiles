@@ -213,6 +213,24 @@ def test_tracked_issues_are_skipped(env):
     assert names(env.run()) == ["widget-kit#4"]
 
 
+@pytest.mark.parametrize("mention, tracked", [
+    (f"see {GH}/12", True),
+    (f"see {GH}/12/ for details", True),
+    (f"see {GH}/12#issuecomment-99", True),
+    (f"filed [[{GH}/12][#12]]", True),
+    ("filed example-org/widget-kit#12 today", True),
+    ("filed (Example-Org/Widget-Kit#12).", True),
+    (f"see {GH}/123", False),
+    ("filed example-org/widget-kit#123", False),
+    ("filed other/widget-kit#12", False),
+    ("filed widget-kit#12", False),
+])
+def test_issue_mentioned_anywhere_in_an_org_file_is_skipped(env, mention, tracked):
+    env.work.write_text(WORK + f"Done:\n- [2026-11-01] {mention}\n")
+    env.issue(12)
+    assert names(env.run()) == ([] if tracked else ["widget-kit#12"])
+
+
 def test_proposed_issue_is_not_proposed_again(env):
     env.issue(12)
     env.run("--apply")
