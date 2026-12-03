@@ -31,9 +31,9 @@ are followed. When one part of a command blocks and another asks, it blocks.
 Deny by default. These ask, even in my own repositories:
 - git or gh anywhere in a command other than as its first word: after uv run,
   env, xargs, timeout, sh -c, python -c, awk, find -exec, in $(...) or
-  backticks, or on a later line. echo, printf, cat, grep, rg and jq do not
-  run their arguments, so text in them passes; so does text in a git or gh
-  command, such as a commit message or a comment body.
+  backticks, or on a later line. echo, printf, cat, grep, rg, jq and
+  track-entry do not run their arguments, so text in them passes; so does
+  text in a git or gh command, such as a commit message or a comment body.
 - a gh command that is not a known read (pr view/list/diff/checks/status,
   issue view/list/status, repo view, run view/list/watch, workflow
   view/list, release view/list, label list, search, auth status, gh api
@@ -113,7 +113,7 @@ RISKY_PUSH = ("delete", "mirror", "prune", "force", "force-with-lease", "force-i
               "receive-pack", "exec")
 
 # Commands that never run their arguments, and interpreters that run stdin.
-DATA = {"echo", "printf", "cat", "grep", "rg", "jq"}
+DATA = {"echo", "printf", "cat", "grep", "rg", "jq", "track-entry"}
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3", "perl", "ruby", "node"}
 # git or gh as a word of its own, as a token, and as the start of $(...).
 WORD_RE = re.compile(r"(?<![\w.-])(?:git|gh)(?![\w./-])")

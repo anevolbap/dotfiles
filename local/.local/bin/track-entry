@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+"""track-entry: change the state of one tracker entry in the org files.
+
+    track-entry <slug> <op> [args]
+
+    show                          print the entry
+    keyword <KW>                  set the heading keyword
+    status <text>                 set :STATUS:
+    prop <NAME> <value>           set a drawer property (never SLUG)
+    next <text> | next --clear    replace, add or remove the NEXT: line
+    pending <text>                add `- [ ] <text>` to the Pending: list
+    tick <substring>              tick the one open box that contains it
+    decide <question> --recommended <option>
+                                  add a decide: line and point NEXT: at it
+    decided <substring> <text>    rewrite the ticked decide: line that contains
+                                  it as `- [X] decided [date]: <text>`
+    posted <substring> <text>     the same for a ticked approve: line
+    done <text>                   add `- [YYYY-MM-DD] <text>` to the Done: log
+
+The words after the op are joined with spaces (for decided and posted, after
+the substring). Text with a line break is refused.
+
+Only a script writes tracker state: pr-shepherd runs cannot Edit or Write the
+org files and call this instead. The entry is found by its :SLUG: in the
+files of PR_SHEPHERD_ORG_FILES (colon-separated; default
+~/Documents/org/projects.org and ~/Documents/work/org/work.org), in any state.
+No match, or more than one, is an error.
+
+Rules, from the track skill:
+- keyword takes only a keyword declared in the file's #+TODO: or #+SEQ_TODO:
+  lines. A closed one (after |) is refused while the entry has an open box or
+  a NEXT: line: tick or clear them first, or keep the entry open.
+- NEXT: lives in the entry's own body, above its first sub-heading. next
+  replaces the last NEXT: line and drops older ones, or adds one at the end of
+  the body.
+- pending adds to the body's Pending: list, or creates it above NEXT:.
+- tick, decided and posted need exactly one matching line.
+- done appends to the Done: log under the entry's Context sub-heading. With no
+  Context, a Done: group in the body (tasks.org layout) gets it. Else tasks.org
+  gets a new Done: group above Pending: and NEXT:, and any other file a new
+  Context sub-heading with a Done: log, above the other sub-headings.
+
+A write takes a lock (TRACK_ENTRY_STATE, default ~/.local/state/track-entry,
+file <org file name>.lock), reads the file again, refuses when Emacs has
+unsaved changes in it, applies the change and checks the result: the drawer is
+intact with the same :SLUG:, at most one NEXT: in the body and none under
+Context, no closed keyword with an open box or NEXT:, and no line outside the
+entry changed. A failed check writes nothing. The file is replaced at once
+(temp file and rename, same mode). If Emacs visits it and the buffer is
+unmodified, the buffer is reverted, so Emacs does not keep a stale copy. One
+line says what changed. Exit 1 when it refuses, 2 on a usage error.
+"""
+
+import fcntl
+import os
+import re
+import subprocess
+import sys
+from datetime import date
+
+HOME = os.path.expanduser("~")
+ORG_FILES = [os.path.expanduser(p) for p in os.environ.get(
+    "PR_SHEPHERD_ORG_FILES",
+    f"{HOME}/Documents/org/projects.org:{HOME}/Documents/work/org/work.org",
+).split(":") if p]
+STATE = os.path.expanduser(os.environ.get("TRACK_ENTRY_STATE",
+                                          f"{HOME}/.local/state/track-entry"))
+
+HEAD_RE = re.compile(r"^(\*+) ")
+PLANNING_RE = re.compile(r"^\s*(?:SCHEDULED|DEADLINE|CLOSED):")
+PROP_RE = re.compile(r"^(\s*):([^:\s]+):(?:\s.*)?$")
+SLUG_RE = re.compile(r"^\s*:SLUG:\s+(\S+)\s*$")
+KEYWORDS_RE = re.compile(r"^#\+(?:SEQ_|TYP_)?TODO:(.*)$")
+OPEN_BOX_RE = re.compile(r"^\s*- \[ \] ")
+NEXT_RE = re.compile(r"^NEXT:")
+ITEM_RE = re.compile(r"^(?:\s*- |\s+\S)")  # a list item or its continuation
+CONTEXT_RE = re.compile(r"^\*+ Context(?:\s+:[\w@#%:]+:)?\s*$")
+NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
+
+
+class Refused(Exception):
+    pass
+
+
+class Usage(Exception):
+    pass
+
+
+def keywords(lines):
+    """(open, closed) keywords declared in the file; org's TODO | DONE if none."""
+    opened, closed = [], []
+    for line in lines:
+        m = KEYWORDS_RE.match(line)
+        if not m:
+            continue
+        words = [re.sub(r"\(.*\)$", "", w) for w in m.group(1).split()]
+        at = words.index("|") if "|" in words else len(words) - 1
+        opened += words[:at]
+        closed += [w for w in words[at:] if w != "|"]
+    return (opened, closed) if opened or closed else (["TODO"], ["DONE"])
+
+
+def locate(lines, at):
+    """Where the parts of the entry whose heading is lines[at] are."""
+    level = len(HEAD_RE.match(lines[at]).group(1))
+    end = next((i for i in range(at + 1, len(lines))
+                if (m := HEAD_RE.match(lines[i])) and len(m.group(1)) <= level), len(lines))
+    own_end = next((i for i in range(at + 1, end) if HEAD_RE.match(lines[i])), end)
+    i = at + 1
+    while i < own_end and PLANNING_RE.match(lines[i]):
+        i += 1
+    drawer = None
+    if i < own_end and lines[i].strip() == ":PROPERTIES:":
+        close = next((j for j in range(i + 1, own_end) if lines[j].strip() == ":END:"), None)
+        if close is not None:
+            drawer = (i, close)
+    return {"at": at, "level": level, "end": end, "own_end": own_end, "drawer": drawer,
+            "body": drawer[1] + 1 if drawer else i}
+
+
+def find(lines, slug):
+    """Heading indexes of the entries whose drawer has :SLUG: slug."""
+    found, heading = [], None
+    for i, line in enumerate(lines):
+        if HEAD_RE.match(line):
+            heading = i
+        m = SLUG_RE.match(line)
+        if m and m.group(1) == slug and heading is not None:
+            drawer = locate(lines, heading)["drawer"]
+            if drawer and drawer[0] < i < drawer[1]:
+                found.append(heading)
+    return found
+
+
+def body(e):
+    return range(e["body"], e["own_end"])
+
+
+def end_of(lines, start, stop):
+    """The index after the last non-blank line of lines[start:stop], or start."""
+    return max([i + 1 for i in range(start, stop) if lines[i].strip()], default=start)
+
+
+def insert_group(lines, at, start, group):
+    """Insert `group` at `at`, with one blank line around it where needed."""
+    before = [""] if at > start and lines[at - 1].strip() else []
+    after = [""] if at < len(lines) and lines[at].strip() else []
+    lines[at:at] = before + group + after
+
+
+def append_item(lines, head, stop, item):
+    """Add `item` at the end of the list that follows lines[head]."""
+    j = head + 1
+    while j < stop and ITEM_RE.match(lines[j]):
+        j += 1
+    lines.insert(j, item)
+
+
+def remove_line(lines, i):
+    """Remove lines[i], and a blank line it leaves doubled."""
+    del lines[i]
+    if 0 < i < len(lines) and not lines[i - 1].strip() and not lines[i].strip():
+        del lines[i]
+
+
+def heading_keyword(line, known):
+    """(stars, keyword or None, title) of a heading."""
+    stars, rest = line.split(" ", 1)
+    first, _, title = rest.partition(" ")
+    return (stars, first, title) if first in known else (stars, None, rest)
+
+
+def contexts(lines, e):
+    """Indexes of the entry's Context sub-headings."""
+    return [i for i in range(e["own_end"], e["end"])
+            if CONTEXT_RE.match(lines[i])
+            and len(HEAD_RE.match(lines[i]).group(1)) == e["level"] + 1]
+
+
+def next_heading(lines, i, stop):
+    return next((j for j in range(i + 1, stop) if HEAD_RE.match(lines[j])), stop)
+
+
+def problems(lines, at, slug, kw):
+    """What is wrong with the entry at `at`, as short phrases."""
+    if at >= len(lines) or not HEAD_RE.match(lines[at]):
+        return ["the heading moved"]
+    e, out = locate(lines, at), []
+    if not e["drawer"]:
+        out.append("the property drawer is broken")
+    else:
+        props = lines[e["drawer"][0] + 1:e["drawer"][1]]
+        if not all(PROP_RE.match(x) for x in props):
+            out.append("a drawer line is not a property")
+        if [m.group(1) for x in props if (m := SLUG_RE.match(x))] != [slug]:
+            out.append(":SLUG: changed")
+    nexts = [i for i in body(e) if NEXT_RE.match(lines[i])]
+    if len(nexts) > 1:
+        out.append(f"{len(nexts)} NEXT: lines in the body")
+    for c in contexts(lines, e):
+        if any(NEXT_RE.match(lines[i]) for i in range(c + 1, next_heading(lines, c, e["end"]))):
+            out.append("a NEXT: line under Context, below the first sub-heading")
+    keyword = heading_keyword(lines[at], kw[0] + kw[1])[1]
+    if keyword in kw[1]:
+        if any(OPEN_BOX_RE.match(lines[i]) for i in body(e)):
+            out.append(f"closed keyword {keyword} with an open box")
+        if nexts:
+            out.append(f"closed keyword {keyword} with a NEXT: line")
+    return out
+
+
+# Ops. Each changes `lines` in place and returns what it did.
+
+
+def op_keyword(lines, e, args, ctx):
+    [new] = args
+    opened, closed = ctx["kw"]
+    if new not in opened + closed:
+        raise Refused(f"{new} is not a keyword of {ctx['name']} "
+                      f"({' '.join(opened)} | {' '.join(closed)})")
+    if new in closed:
+        work = [what for what, rx in (("an open box", OPEN_BOX_RE), ("a NEXT: line", NEXT_RE))
+                if any(rx.match(lines[i]) for i in body(e))]
+        if work:
+            raise Refused(f"{new} closes the entry, but it still has {' and '.join(work)}. "
+                          "Clear them first (tick, next --clear), or keep the entry open "
+                          "and set its status")
+    stars, old, title = heading_keyword(lines[e["at"]], opened + closed)
+    lines[e["at"]] = f"{stars} {new} {title}".rstrip()
+    return f"keyword {old or '(none)'} -> {new}"
+
+
+def set_prop(lines, e, name, value):
+    start, close = e["drawer"]
+    for i in range(start + 1, close):
+        m = PROP_RE.match(lines[i])
+        if m and m.group(2).upper() == name.upper():
+            lines[i] = f"{m.group(1)}:{m.group(2)}: {value}"
+            return f":{m.group(2)}: {value}"
+    lines.insert(close, f":{name}: {value}")
+    return f":{name}: {value} (added)"
+
+
+def op_status(lines, e, args, ctx):
+    return set_prop(lines, e, "STATUS", " ".join(args))
+
+
+def op_prop(lines, e, args, ctx):
+    name = args[0]
+    if name.upper() == "SLUG":
+        raise Refused("slugs never change")
+    if not NAME_RE.match(name):
+        raise Refused(f"{name} is not a property name")
+    return set_prop(lines, e, name, " ".join(args[1:]))
+
+
+def op_next(lines, e, args, ctx):
+    nexts = [i for i in body(e) if NEXT_RE.match(lines[i])]
+    if args == ["--clear"]:
+        for i in reversed(nexts):
+            remove_line(lines, i)
+        return "NEXT: cleared" if nexts else "no NEXT: line"
+    line = "NEXT: " + " ".join(args)
+    if nexts:
+        lines[nexts[-1]] = line
+        for i in reversed(nexts[:-1]):
+            remove_line(lines, i)
+        return line
+    insert_group(lines, end_of(lines, e["body"], e["own_end"]), e["body"], [line])
+    return line + " (added)"
+
+
+def op_pending(lines, e, args, ctx):
+    item = "- [ ] " + " ".join(args)
+    head = next((i for i in body(e) if lines[i].strip() == "Pending:"), None)
+    if head is not None:
+        append_item(lines, head, e["own_end"], item)
+    else:
+        nexts = [i for i in body(e) if NEXT_RE.match(lines[i])]
+        at = nexts[0] if nexts else end_of(lines, e["body"], e["own_end"])
+        insert_group(lines, at, e["body"], ["Pending:", item])
+    return f"pending: {item}"
+
+
+def one(lines, e, rx, sub, what):
+    """The index of the one line in the body that matches `rx` and whose
+    text (group 2) contains `sub`. `what` names the line, as (one, many)."""
+    hits = [i for i in body(e) if (m := rx.match(lines[i])) and sub in m.group(2)]
+    if not hits:
+        raise Refused(f"no {what[0]} contains {sub!r}")
+    if len(hits) > 1:
+        raise Refused(f"{len(hits)} {what[1]} contain {sub!r}: "
+                      + "; ".join(lines[i].strip() for i in hits))
+    return hits[0]
+
+
+def op_tick(lines, e, args, ctx):
+    rx = re.compile(r"^(\s*)- \[ \] (.*)$")
+    i = one(lines, e, rx, " ".join(args), ("open box", "open boxes"))
+    lines[i] = lines[i].replace("- [ ] ", "- [X] ", 1)
+    return f"ticked: {lines[i].strip()}"
+
+
+def op_decide(lines, e, args, ctx):
+    k = args.index("--recommended")
+    op_pending(lines, e, [f"decide: {' '.join(args[:k])} (recommended: {' '.join(args[k + 1:])})"],
+               ctx)
+    op_next(lines, locate(lines, e["at"]), ["answer the decide: line above"], ctx)
+    return f"decide: {' '.join(args[:k])}, NEXT: points at it"
+
+
+def op_handled(lines, e, args, ctx):
+    kind = "decide" if ctx["op"] == "decided" else "approve"
+    rx = re.compile(rf"^(\s*)- \[[xX]\] {kind}: (.*)$")
+    i = one(lines, e, rx, args[0], (f"ticked {kind}: line", f"ticked {kind}: lines"))
+    indent = rx.match(lines[i]).group(1)
+    lines[i] = f"{indent}- [X] {ctx['op']} [{ctx['today']}]: " + " ".join(args[1:])
+    return lines[i].strip()
+
+
+def op_done(lines, e, args, ctx):
+    bullet = f"- [{ctx['today']}] " + " ".join(args)
+    found = contexts(lines, e)
+    if found:
+        start, stop = found[0] + 1, next_heading(lines, found[0], e["end"])
+        head = next((i for i in range(start, stop) if lines[i].strip() == "Done:"), None)
+        if head is not None:
+            append_item(lines, head, stop, bullet)
+        else:
+            insert_group(lines, end_of(lines, start, stop), start, ["Done:", bullet])
+        return f"done: {bullet}"
+    head = next((i for i in body(e) if lines[i].strip() == "Done:"), None)
+    if head is not None:
+        append_item(lines, head, e["own_end"], bullet)
+    elif ctx["name"] == "tasks.org":
+        marks = [i for i in body(e) if lines[i].strip() == "Pending:" or NEXT_RE.match(lines[i])]
+        at = marks[0] if marks else end_of(lines, e["body"], e["own_end"])
+        insert_group(lines, at, e["body"], ["Done:", bullet])
+    else:
+        insert_group(lines, end_of(lines, e["body"], e["own_end"]), e["body"],
+                     ["*" * (e["level"] + 1) + " Context", "Done:", bullet])
+    return f"done: {bullet}"
+
+
+OPS = {"keyword": op_keyword, "status": op_status, "prop": op_prop, "next": op_next,
+       "pending": op_pending, "tick": op_tick, "decide": op_decide, "decided": op_handled,
+       "posted": op_handled, "done": op_done}
+
+
+def check_args(op, args):
+    """Raise Usage when the op has the wrong arguments, Refused when a text
+    has a line break."""
+    if op == "show":
+        ok = not args
+    elif op == "keyword":
+        ok = len(args) == 1
+    elif op == "next":
+        ok = bool(" ".join(args).strip()) and ("--clear" not in args or args == ["--clear"])
+    elif op in ("prop", "decided", "posted"):
+        ok = len(args) >= 2 and bool(args[0].strip()) and bool(" ".join(args[1:]).strip())
+    elif op == "decide":
+        k = args.index("--recommended") if "--recommended" in args else 0
+        ok = 0 < k < len(args) - 1
+    else:
+        ok = bool(" ".join(args).strip())
+    if not ok:
+        raise Usage()
+    if any("\n" in a or "\r" in a for a in args):
+        raise Refused("text must be one line")
+
+
+def elisp_string(s):
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def emacs(expr):
+    try:
+        r = subprocess.run(["emacsclient", "-e", expr], capture_output=True, text=True,
+                           timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return r.stdout.strip().strip('"') if r.returncode == 0 else ""
+
+
+def buffer_state(path):
+    """'modified', 'clean', or 'none' when Emacs does not visit `path` or
+    does not answer."""
+    state = emacs(f"(let ((b (find-buffer-visiting {elisp_string(path)}))) "
+                  '(cond ((null b) "none") ((buffer-modified-p b) "modified") (t "clean")))')
+    return state if state in ("modified", "clean") else "none"
+
+
+def revert(path):
+    """Revert the buffer of `path`, only if it is still unmodified."""
+    emacs(f"(let ((b (find-buffer-visiting {elisp_string(path)}))) "
+          "(when (and b (not (buffer-modified-p b))) "
+          "(with-current-buffer b (revert-buffer t t t)) t))")
+
+
+def write(path, slug, op, args):
+    name = os.path.basename(path)
+    real = os.path.realpath(path)
+    os.makedirs(STATE, exist_ok=True)
+    with open(os.path.join(STATE, f"{name}.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        old = open(real).read()
+        if buffer_state(path) == "modified":
+            raise Refused(f"Emacs has unsaved changes in {name}, save it first")
+        lines = old.split("\n")
+        found = find(lines, slug)
+        if len(found) != 1:
+            raise Refused(f"{len(found)} entries have :SLUG: {slug} in {name} now")
+        e = locate(lines, found[0])
+        kw = keywords(lines)
+        new = list(lines)
+        ctx = {"kw": kw, "name": name, "op": op, "today": date.today().isoformat()}
+        did = OPS[op](new, e, args, ctx)
+        if new == lines:
+            return f"unchanged, {did}"
+        bad = problems(new, e["at"], slug, kw)
+        if new[:e["at"]] != lines[:e["at"]] or (
+                new[locate(new, e["at"])["end"]:] != lines[e["end"]:]):
+            bad.append("a line outside the entry changed")
+        if bad:
+            closed = [b for b in bad if b.startswith("closed keyword")]
+            hint = (f". To add work, reopen it first: track-entry {slug} keyword "
+                    f"{'TODO' if 'TODO' in kw[0] else kw[0][0]}") if closed else ""
+            raise Refused(f"not written, the entry would break: {'; '.join(bad)}{hint}")
+        if open(real).read() != old:
+            raise Refused(f"{name} changed while track-entry ran, run it again")
+        folder = os.path.dirname(real)
+        tmp = os.path.join(folder, f".{os.path.basename(real)}.{os.getpid()}.tmp")  # not *.org
+        with open(tmp, "w") as f:
+            f.write("\n".join(new))
+        os.chmod(tmp, os.stat(real).st_mode & 0o7777)
+        os.replace(tmp, real)
+        if buffer_state(path) == "clean":
+            revert(path)
+    return did
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] not in OPS and argv[1] != "show":
+        print("\n\n".join(__doc__.split("\n\n")[1:3]), file=sys.stderr)
+        return 2
+    slug, op, args = argv[0], argv[1], argv[2:]
+    try:
+        check_args(op, args)
+        hits = []
+        for path in ORG_FILES:
+            try:
+                lines = open(path).read().split("\n")
+            except OSError:
+                continue
+            hits += [(path, at, lines) for at in find(lines, slug)]
+        if not hits:
+            raise Refused(f"no entry has :SLUG: {slug} in {', '.join(ORG_FILES)}")
+        if len(hits) > 1:
+            raise Refused(f"{len(hits)} entries have :SLUG: {slug}: "
+                          + ", ".join(f"{p}:{at + 1}" for p, at, _ in hits))
+        path, at, lines = hits[0]
+        if op == "show":
+            print("\n".join(lines[at:end_of(lines, at, locate(lines, at)["end"])]))
+            return 0
+        did = write(path, slug, op, args)
+    except Usage:
+        print("\n\n".join(__doc__.split("\n\n")[1:3]), file=sys.stderr)
+        return 2
+    except Refused as e:
+        print(f"track-entry: {slug}: {e}", file=sys.stderr)
+        return 1
+    print(f"track-entry: {slug}: {did} ({os.path.basename(path)})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

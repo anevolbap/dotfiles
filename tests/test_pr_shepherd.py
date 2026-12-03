@@ -66,6 +66,7 @@ with open(os.path.join(d, "claude-calls.jsonl"), "a") as f:
     f.write(json.dumps({"args": sys.argv[1:], "cwd": os.getcwd(),
                         "config": os.environ.get("CLAUDE_CONFIG_DIR"),
                         "run": os.environ.get("PR_SHEPHERD_RUN"),
+                        "path": os.environ.get("PATH"),
                         "seen": json.load(open(state)) if os.path.exists(state) else None})
             + "\n")
 time.sleep(float(os.environ.get("FAKE_CLAUDE_SLEEP", "0")))
@@ -726,6 +727,50 @@ def test_runs_get_a_narrow_allowlist_and_cannot_edit_guard_rails(env):
                  "~/Documents/repos-mios/dotfiles-personal/**"):
         assert f"Edit({path})" in denied and f"Write({path})" in denied, path
     assert "`uv run pytest`, `uv run pre-commit`" in args[-1]
+    # The tracker changes only through track-entry. The org file is outside
+    # HOME here, and `//` starts an absolute path in a permission rule.
+    assert "Bash(track-entry:*)" in allowed
+    assert f"Edit(/{env.org})" in denied and f"Write(/{env.org})" in denied
+
+
+def test_org_files_under_home_are_denied_by_their_home_path(env):
+    org = env.home / "Documents" / "org" / "projects.org"
+    org.parent.mkdir(parents=True)
+    org.write_text(env.org.read_text())
+    env.env["PR_SHEPHERD_ORG_FILES"] = str(org)
+    env.run("--run-one", "reject-duplicate-dates")
+    args = env.calls()[0]["args"]
+    denied = args[args.index("--disallowedTools") + 1:args.index("--")]
+    assert "Edit(~/Documents/org/projects.org)" in denied
+    assert "Write(~/Documents/org/projects.org)" in denied
+
+
+def test_runs_find_the_scripts_in_local_bin(env):
+    env.run("--run-one", "reject-duplicate-dates")
+    assert env.calls()[0]["path"].split(":")[0] == f"{env.home}/.local/bin"
+
+
+def test_prompts_update_the_tracker_only_through_track_entry(env):
+    env.env["PR_SHEPHERD_ACT"] = "state"
+    env.run("--run-one", "reject-duplicate-dates")
+    tick(env, "- [X] decide: rename x (recommended: keep)")
+    env.run("--decisions")
+    env.run()
+    env.set_pr(state="closed", merged=True)
+    env.run()
+    prompts = [call["args"][-1] for call in env.calls()]
+    assert len(prompts) == 3
+    for prompt in prompts:
+        assert "only with `track-entry reject-duplicate-dates <op>`" in prompt
+        assert "Never edit the org files" in prompt
+        assert "=command=" in prompt  # no backticks or $( in the text
+    run, decide, merge = prompts
+    for prompt in (run, decide):
+        assert "`track-entry reject-duplicate-dates decide '<question>' --recommended" in prompt
+        assert "`track-entry reject-duplicate-dates done '<what you did" in prompt
+    assert "`track-entry reject-duplicate-dates decided '<part of the line>'" in decide
+    assert "`track-entry reject-duplicate-dates posted '<part of the line>'" in decide
+    assert "track skill" not in merge
 
 
 @pytest.mark.parametrize("hooks", [
@@ -777,10 +822,13 @@ def test_merge_prompt_keeps_the_entry_open_when_work_is_left(env):
     env.set_pr(state="closed", merged=True)
     env.run()
     prompt = env.calls()[0]["args"][-1]
-    assert "set the heading keyword to MERGED" in prompt
+    assert ("run `track-entry reject-duplicate-dates next --clear`, then "
+            "`track-entry reject-duplicate-dates status 'merged [<mergedAt date>]'`, then "
+            "`track-entry reject-duplicate-dates keyword MERGED`") in prompt
     assert "keep the heading keyword" in prompt
-    assert "`PR #7 merged [<mergedAt date>], <what is left>`" in prompt
+    assert "status 'PR #7 merged [<mergedAt date>], <what is left>'" in prompt
     assert "Never add a decide: line about the keyword." in prompt
+    assert "`track-entry reject-duplicate-dates pending 'add a follow-up entry for" in prompt
 
 
 def test_skipped_run_does_not_use_a_slot(env):

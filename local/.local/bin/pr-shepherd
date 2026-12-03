@@ -28,8 +28,9 @@ not fetched again. PRs are fetched in parallel.
 
 Merges and closes:
 - my PR merged, with "state" in PR_SHEPHERD_ACT: a headless run that only
-  updates the tracker entry (:STATUS:, Done: line, follow-up issues; MERGED
-  only when no work is left in the entry). It touches no git state: wt-gc
+  updates the tracker entry (:STATUS:, Done: line, a Pending box for a
+  follow-up issue; MERGED only when no work is left in the entry). It touches
+  no git state: wt-gc
   removes the worktree and branch WT_GC_MERGED_DAYS days (default 7) after
   the merge. A merged PR whose update has not run yet (seen before "state"
   was in ACT, or while the entry was PAUSED) gets it on the next poll;
@@ -78,13 +79,16 @@ A run:
   budget and a 45-minute timeout (a critical notification when it times
   out). Edit and Write are denied in ~/.claude,
   ~/.claude-work, ~/.local/bin, ~/.config and the dotfiles repositories, so a
-  run cannot change its own guard rails. The PreToolUse hooks still apply,
-  and the run has PR_SHEPHERD_RUN=1, which makes claude-publish-guard block
+  run cannot change its own guard rails, and on the org files: a run changes
+  its entry only with track-entry (keyword, status, next, pending, tick,
+  decide, decided, posted, done), which refuses a closed keyword while work is
+  open. The run has ~/.local/bin first on PATH. The PreToolUse hooks still
+  apply, and the run has PR_SHEPHERD_RUN=1, which makes claude-publish-guard block
   what it would ask; so the hook decides what may be pushed or posted.
   When the PR branch is not in my repository, the run is told it cannot push:
   it commits locally and sets NEXT: to the push command for me. Decisions go
-  into the entry as `- [ ] decide:` lines with the NEXT: line pointing at
-  them;
+  into the entry as `- [ ] decide:` lines (track-entry decide) with the NEXT:
+  line pointing at them;
 - ends with a desktop notification. The session keeps the slug as its name.
 
 Ticked decisions: a run may leave `- [ ] decide: <question> (recommended:
@@ -153,31 +157,37 @@ ALLOWED = [
     "Bash(git:*)", "Bash(gh:*)", "Bash(uv run pytest:*)", "Bash(uv run pre-commit:*)",
     "Bash(uv sync:*)", "Bash(rg:*)", "Bash(ls:*)", "Bash(cat:*)",
     "Bash(head:*)", "Bash(tail:*)", "Bash(sed -n:*)", "Bash(date:*)",
-    "Bash(diff:*)", "Bash(mkdir:*)", "Bash(jq:*)", "Bash(wc:*)",
+    "Bash(diff:*)", "Bash(mkdir:*)", "Bash(jq:*)", "Bash(wc:*)", "Bash(track-entry:*)",
 ]
 # Where the guard rails live: hooks, settings, scripts, units, dotfiles.
 GUARD_RAILS = ["~/.claude/**", "~/.claude-work/**", "~/.local/bin/**", "~/.config/**",
                "~/Documents/repos-mios/dotfiles/**", "~/Documents/repos-mios/dotfiles-personal/**"]
+# The org files change only through track-entry. In a permission rule ~/
+# starts a path in HOME and // an absolute path; a single / would be relative
+# to the settings file.
+ORG_RULES = ["~" + p[len(HOME):] if p.startswith(HOME + "/") else "/" + p
+             for p in map(os.path.abspath, ORG_FILES)]
 DENIED = [
     "Bash(git push --force:*)", "Bash(git push -f:*)", "Bash(git push --force-with-lease:*)",
     "Bash(git reset --hard:*)", "Bash(git branch -D:*)", "Bash(git worktree remove:*)",
     "Bash(gh pr merge:*)", "Bash(gh pr close:*)", "Bash(gh issue create:*)",
-] + [f"{tool}({path})" for path in GUARD_RAILS for tool in ("Edit", "Write")]
+] + [f"{tool}({path})" for path in GUARD_RAILS + ORG_RULES for tool in ("Edit", "Write")]
 GUARDS = ("claude-publish-guard", "claude-branch-check")
 TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
 
 HOW = """How to work:
 - Nobody can answer a question or approve a prompt, and a command that needs approval is refused. If a command is refused, do not try another way: record it as a decision and stop.
-- Run one simple command per Bash call: no pipes, `;`, `&&` or `cd`. Read files with the Read and Grep tools. `git`, `gh`, `uv run pytest`, `uv run pre-commit`, `uv sync` and `rg` work.
-- Put scratch files (repro scripts, notes) under {drafts}/scratch/, never in the repository: you cannot delete files there."""
+- Run one simple command per Bash call: no pipes, `;`, `&&` or `cd`. Read files with the Read and Grep tools. `git`, `gh`, `uv run pytest`, `uv run pre-commit`, `uv sync`, `rg` and `track-entry` work.
+- Put scratch files (repro scripts, notes) under {drafts}/scratch/, never in the repository: you cannot delete files there.
+- Change the tracker entry only with `track-entry {slug} <op>`: `keyword`, `status`, `next`, `pending`, `tick`, `decide`, `decided`, `posted` and `done`; `track-entry {slug} show` prints the entry. Never edit the org files: Edit and Write are denied on them. This wins over any skill or command file that says to edit the entry by hand. Put each text in single quotes and write commands in it as =command=, never in backticks or $(...)."""
 
 RULES = HOW + """
 
 What you do on your own on this PR, which Pablo authored: commits (one per review point or decision), the push to its branch, replies on review threads, comments in the PR conversation, edits of the PR title or body, re-requesting review from past reviewers, and `gh pr ready`. Before you post any text, follow ~/.claude/oss-contributions.md: (1) check every factual claim with a command, and cut or rewrite any claim you cannot prove; (2) review the text against its style rules; (3) check the PR timeline so nothing is posted twice. Write the text to {drafts}/{slug}-<short-name>.md first and post it with `-F body=@<file>`.
 
-Critical decisions are for Pablo, and only these: a design choice with real tradeoffs, a scope change, disagreeing with or pushing back on a maintainer, a new issue, closing anything, and text that needs a claim no command can check. For one of these, do not wait: add `- [ ] decide: <question> (recommended: <option>)` to the entry's Pending, set NEXT: to it, commit the local work, and do not push or post anything for this PR until it is decided, so the push, the replies and the re-request go out together. Decide everything else yourself, with the option you would recommend.
+Critical decisions are for Pablo, and only these: a design choice with real tradeoffs, a scope change, disagreeing with or pushing back on a maintainer, a new issue, closing anything, and text that needs a claim no command can check. For one of these, do not wait: run `track-entry {slug} decide '<question>' --recommended '<option>'` (it adds the decide: line to Pending and points NEXT: at it), commit the local work, and do not push or post anything for this PR until it is decided, so the push, the replies and the re-request go out together. Decide everything else yourself, with the option you would recommend.
 
-At the end, update the entry: :STATUS:, NEXT:, and a dated Done: line in the Context with what you posted (links) and the proof commands. End with one line of at most 120 characters that says what you did."""
+At the end, update the entry: `track-entry {slug} status '<where it stands>'`, `track-entry {slug} next '<next action>'` and `track-entry {slug} done '<what you did and posted (links), with the proof commands>'`. End with one line of at most 120 characters that says what you did."""
 
 PROMPT = """You run unattended, started by pr-shepherd.
 
@@ -192,21 +202,21 @@ DECIDE_PROMPT = """You run unattended, started by pr-shepherd because Pablo tick
 Ticked lines:
 {ticked}
 
-A ticked `decide:` line means: take the recommended option, unless the line says (chose: ...), then take that. A ticked `approve:` line means: post that draft, after the three checks below; fix the draft first if a check fails. Read {config}/commands/resume-entry.md and the entry for context, but act only on these lines. You are in the worktree {worktree}. Rewrite each ticked line as `- [X] decided [YYYY-MM-DD]: <the question>, <what you did>` or `- [X] posted [YYYY-MM-DD]: <what>, <link>`.
+A ticked `decide:` line means: take the recommended option, unless the line says (chose: ...), then take that. A ticked `approve:` line means: post that draft, after the three checks below; fix the draft first if a check fails. Read {config}/commands/resume-entry.md and the entry for context, but act only on these lines. You are in the worktree {worktree}. Rewrite each ticked line with `track-entry {slug} decided '<part of the line>' '<the question>, <what you did>'` or `track-entry {slug} posted '<part of the line>' '<what>, <link>'`; it becomes `- [X] decided [YYYY-MM-DD]: ...` or `- [X] posted [YYYY-MM-DD]: ...`.
 
 """ + RULES
 
 
 MERGE_PROMPT = """You run unattended, started by pr-shepherd: {repo}#{number}, tracked as "{slug}", was merged.
 
-Update only that tracker entry, with the track skill. Git cleanup is not yours: wt-gc removes the worktree and the local branch {keep_days} days after the merge. Do not run any git command that changes something, and do not post, comment or create anything on GitHub.
+Update only that tracker entry, with `track-entry {slug} <op>`. Git cleanup is not yours: wt-gc removes the worktree and the local branch {keep_days} days after the merge. Do not run any git command that changes something, and do not post, comment or create anything on GitHub.
 
 1. Check the merge: `gh pr view {number} -R {repo} --json state,mergedAt,mergedBy,mergeCommit`. If the state is not MERGED, change nothing and say so.
-2. Tick the Pending boxes the merge finished. Leave a box open only for real work left after the merge.
-3. If nothing is left in the entry (no open box, and NEXT: names no later work): set the heading keyword to MERGED, set :STATUS: to `merged [<mergedAt date>]`, and remove the NEXT: line.
-4. If work is left (an open box, or a NEXT: that names later work): keep the heading keyword, set :STATUS: to `PR #{number} merged [<mergedAt date>], <what is left>`, and keep NEXT: on that work. Never add a decide: line about the keyword.
-5. Add a dated Done: line in the Context: `Merged by <login> as <short merge commit>; wt-gc removes the worktree and branch after <mergedAt date + {keep_days} days>.`
-6. Read the last comments of the PR (`gh api repos/{repo}/issues/{number}/comments`). If a maintainer names a follow-up issue, add it as a new TODO entry next to this one, with :ISSUE:, :PARENT: {slug} and `NEXT: assess it`.
+2. Read the last comments of the PR (`gh api repos/{repo}/issues/{number}/comments`). If a maintainer names a follow-up issue, run `track-entry {slug} pending 'add a follow-up entry for <issue url>, with :PARENT: {slug}'`: Pablo adds the entry, and the box is work left.
+3. Tick the Pending boxes the merge finished (`track-entry {slug} tick '<part of the box>'`). Leave a box open only for real work left after the merge.
+4. If nothing is left in the entry (no open box, and NEXT: names no later work): run `track-entry {slug} next --clear`, then `track-entry {slug} status 'merged [<mergedAt date>]'`, then `track-entry {slug} keyword MERGED`. track-entry refuses MERGED while a box is open or a NEXT: line is left.
+5. If work is left (an open box, or a NEXT: that names later work): keep the heading keyword, run `track-entry {slug} status 'PR #{number} merged [<mergedAt date>], <what is left>'`, and keep NEXT: on that work (`track-entry {slug} next '<the work>'`). Never add a decide: line about the keyword.
+6. Add a dated Done: line: `track-entry {slug} done 'Merged by <login> as <short merge commit>; wt-gc removes the worktree and branch after <mergedAt date + {keep_days} days>.'`
 
 """ + HOW + """
 
@@ -551,7 +561,8 @@ def run_entry(entry, trigger, ticked=None, merged=False, pr=None, me=None):
                "--disallowedTools", *DENIED, "--", prompt]
         try:
             r = subprocess.run(cmd, cwd=worktree,
-                               env=dict(os.environ, CLAUDE_CONFIG_DIR=config, PR_SHEPHERD_RUN="1"),
+                               env=dict(os.environ, CLAUDE_CONFIG_DIR=config, PR_SHEPHERD_RUN="1",
+                                        PATH=f"{HOME}/.local/bin:{os.environ.get('PATH', '')}"),
                                capture_output=True, text=True, timeout=TIMEOUT)
         except subprocess.TimeoutExpired:
             r = None

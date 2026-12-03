@@ -114,7 +114,14 @@ Get the timestamp with `date '+%Y-%m-%d %a %H:%M'`. Tags cannot contain hyphens.
 4. Dates: if Pablo gives a date ("tomorrow", "Friday", "next week"), add a `SCHEDULED: <YYYY-MM-DD Day>` line right below the heading so it also shows in the daily agenda. A hard deadline uses `DEADLINE:`. No date given, no timestamp.
 5. When work ends: flip the keyword (MERGED with `:STATUS: merged [YYYY-MM-DD]`, `closed [YYYY-MM-DD]` for an issue closed externally, DONE for personal work), and replace the `NEXT:` line with a `Done:` bullet that holds the closing evidence, so the entry leaves `p`. In projects.org that closing bullet goes in the Context `Done:` log, and the summary should say how it ended.
 6. Body follows the structure above. Lines are unwrapped. Plain English, no em-dashes.
-7. Edit the files with the Edit tool. Do not reformat or touch other entries.
+7. Edit the files with the Edit tool, except for state changes, which go through `track-entry` (below). Do not reformat or touch other entries.
+
+## track-entry
+
+`track-entry <slug> <op>` (in `~/.local/bin`) changes the state of the entry with that `:SLUG:`: `keyword`, `status`, `prop`, `next` (or `next --clear`), `pending`, `tick`, `decide`, `decided`, `posted` and `done`; `show` prints the entry. Run it with no arguments for the list. It refuses a closed keyword while a box is open or a `NEXT:` line is left, keeps `NEXT:` above the first sub-heading, writes nothing while Emacs has unsaved changes in the file, and reverts the Emacs buffer after a write.
+
+- pr-shepherd runs must use it: their Edit and Write tools are denied on the org files.
+- Interactive sessions should also prefer it for state changes: keyword, `:STATUS:`, `NEXT:`, Pending boxes, decide lines and Done: bullets. Free-form edits remain fine for the summary and the Context prose, and for entries without a `:SLUG:`.
 
 ## Check
 

@@ -405,6 +405,17 @@ def test_mentions_of_git_or_gh_in_text_pass(own, cmd):
     assert verdict(run_hook(cmd, own)) == "pass", cmd
 
 
+@pytest.mark.parametrize("cmd", [
+    "track-entry my-slug done 'ran =git log -1= and =gh pr view 7=, then git push'",
+    "track-entry my-slug next 'run git push origin feat once CI is green'",
+])
+def test_track_entry_text_that_names_git_passes_in_a_run(own, cmd):
+    assert verdict(run_hook(cmd, own, run_env())) == "pass", cmd
+    # It never runs its text, but $(...) still runs in the shell.
+    subst = "track-entry my-slug done \"$(gh pr merge 1 -R example-org/GadgetPy)\""
+    assert verdict(run_hook(subst, own, run_env())) == "block"
+
+
 def test_reply_that_mentions_git_passes(own, gh_env):
     cmd = f"gh api {CONVERSATION} -f body='Done: git push now skips hooks.'"
     assert verdict(run_hook(cmd, own, gh_env)) == "pass"
