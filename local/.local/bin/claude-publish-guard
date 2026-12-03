@@ -51,7 +51,16 @@ Deny by default. These ask, even in my own repositories:
   --force*, -f, --receive-pack, --exec, or a +refspec or :refspec.
 
 When PR_SHEPHERD_RUN is set (an unattended pr-shepherd run), every ask
-becomes a block: nobody is there to answer.
+becomes a block: nobody is there to answer. A git push in a run also needs
+pr-gate to have passed on the commit it sends, so the marker
+<git common dir>/pr-gate/<sha> must exist; else it blocks with "run pr-gate
+first". `git push`, `git push <remote>`, `git push <remote> HEAD` and
+`git push <remote> <branch>` send HEAD or that local branch's tip, also as
+<src>:<dst> and with -u, -q, -v, -n, --atomic, --porcelain or -o. Any other
+push is blocked: a SHA, HEAD~1 or a tag, several refspecs, --all, --tags or
+another option. So is a push after another command in the same call (cd
+aside), since the hook runs before that command moves HEAD. Interactive
+sessions have no gate.
 """
 
 from __future__ import annotations
@@ -111,6 +120,10 @@ CONFIG_READS = {"--get", "--get-all", "--get-regexp", "--list", "-l"}
 # unambiguous prefix (--del), so prefixes count too.
 RISKY_PUSH = ("delete", "mirror", "prune", "force", "force-with-lease", "force-if-includes",
               "receive-pack", "exec")
+
+# git push options a gated push may use: none adds refs to the push.
+GATE_SWITCHES = {"-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose", "-n", "--dry-run",
+                 "--porcelain", "--atomic", "--progress", "--no-progress"}
 
 # Commands that never run their arguments, and interpreters that run stdin.
 DATA = {"echo", "printf", "cat", "grep", "rg", "jq", "track-entry"}
@@ -195,8 +208,55 @@ def risky_push(args):
     return None
 
 
-def check_push(cwd, args):
-    """args: the tokens after `push`. Returns ('block'|'ask', reason) or None."""
+def pushed_commit(cwd, args):
+    """The commit `git push <args>` sends: HEAD or the tip of one local
+    branch. None when it may send anything else."""
+    positionals, skip = [], False
+    for a in args:
+        if skip:
+            skip = False
+        elif re.match(r"^\d*(?:>>?|<)", a):  # a redirect
+            skip = re.fullmatch(r"\d*(?:>>?|<)", a) is not None
+        elif a in ("-o", "--push-option"):
+            skip = True
+        elif a.startswith(("--push-option=", "--repo=")):
+            continue
+        elif a.startswith("-"):
+            if a not in GATE_SWITCHES and not re.fullmatch(r"-[uqvn]+", a):
+                return None
+        else:
+            positionals.append(a)
+    refs = positionals[1:] or ["HEAD"]
+    if len(refs) > 1:
+        return None
+    src = refs[0].split(":", 1)[0]
+    if src == "HEAD":
+        return git_out(cwd, "rev-parse", "--verify", "-q", "HEAD^{commit}") or None
+    # An exact local branch only: rev-parse would also take feat~1 or feat^.
+    found = git_out(cwd, "show-ref", "--verify", "refs/heads/" + src.removeprefix("refs/heads/"))
+    return found.split()[0] if found else None
+
+
+def gate_missing(cwd, args, alone):
+    """Why an unattended run may not push now, or ''. pr-gate must have
+    passed on the commit: it writes <git common dir>/pr-gate/<sha>."""
+    if not alone:
+        return ("Blocked in an unattended pr-shepherd run: run git push as a command of its "
+                "own (a cd before it is fine), after pr-gate passed on the commit.")
+    sha = pushed_commit(cwd, args)
+    if sha is None:
+        return ("Blocked in an unattended pr-shepherd run: this push may send another commit "
+                "than HEAD or a local branch tip. Push HEAD or the branch, after pr-gate.")
+    common = git_out(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if not common or not os.path.isfile(os.path.join(common, "pr-gate", sha)):
+        return (f"Blocked in an unattended pr-shepherd run: pr-gate has not passed on "
+                f"{sha[:12]}. run pr-gate first, fix what fails, then push.")
+    return ""
+
+
+def check_push(cwd, args, alone=True):
+    """args: the tokens after `push`; alone: no other command runs before it
+    in the call. Returns ('block'|'ask', reason) or None."""
     if "$" in cwd:
         return "block", (f"Blocked: cannot tell which repository this push runs in ({cwd}). "
                          "Use a literal path with git -C or cd, not a shell variable.")
@@ -226,7 +286,8 @@ def check_push(cwd, args):
     risky = risky_push(args)
     if risky:
         return "ask", f"git push {risky} deletes, overwrites or runs a command. Approve?"
-    return None
+    reason = gate_missing(cwd, args, alone) if os.environ.get("PR_SHEPHERD_RUN") else ""
+    return ("block", reason) if reason else None
 
 
 def runs_commands(sub, args):
@@ -245,9 +306,10 @@ def runs_commands(sub, args):
     return ""
 
 
-def check_git(cwd, args):
-    """args: the tokens after `git`. Returns ('block'|'ask', reason) or None;
-    a blocked push wins over an ask for -c."""
+def check_git(cwd, args, alone=True):
+    """args: the tokens after `git`; alone: no other command runs before it.
+    Returns ('block'|'ask', reason) or None; a blocked push wins over an ask
+    for -c."""
     run_cwd, i, config = cwd, 0, None
     while i < len(args) and args[i].startswith("-"):
         opt, value = args[i], ""
@@ -267,7 +329,7 @@ def check_git(cwd, args):
     if i == len(args):
         return config
     if args[i] == "push":
-        result = check_push(run_cwd, args[i + 1:])
+        result = check_push(run_cwd, args[i + 1:], alone)
         return result if result and result[0] == "block" else config or result
     if config:
         return config
@@ -489,6 +551,7 @@ def decide(command, cwd):
         return None
 
     found = []
+    before = False  # a command other than cd ran earlier in the call
     for seg in segments(tokens):
         while seg and re.match(r"^\w+=", seg[0]):  # VAR=value prefixes
             if seg[0].startswith("GIT_CONFIG"):
@@ -503,11 +566,12 @@ def decide(command, cwd):
         if name == "cd" and len(seg) > 1:
             cwd = os.path.join(cwd, os.path.expanduser(seg[1]))
         elif name == "git":
-            found.append(check_git(cwd, seg[1:]))
+            found.append(check_git(cwd, seg[1:], alone=not before))
         elif name == "gh":
             reason = check_gh(cwd, seg[1:])
             if reason:
                 found.append(("ask", reason))
+        before = before or name != "cd"
     found = [f for f in found if f]
     return next((f for f in found if f[0] == "block"), found[0] if found else None)
 

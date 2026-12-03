@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""pr-gate: run the checks a branch must pass before it is pushed.
+
+    pr-gate        in the worktree of the branch
+
+It refuses a worktree with uncommitted or untracked changes: the checks must
+see exactly the commit that will be pushed.
+
+The checks are the per-clone script $(git rev-parse --git-common-dir)/pr-gate.sh
+when it exists, run with bash in the worktree. Else the defaults, on the files
+changed since the merge base with the base branch (deleted files left out):
+- `uv run pre-commit run --files <files>`, if .pre-commit-config.yaml exists
+  and a file changed;
+- `uv run pytest -x -q <test files>`, if test files changed: .py files in a
+  tests/ folder or named test_*.py. pytest exit 5 (no tests collected, for
+  example only a conftest.py changed) counts as a pass.
+The base branch is the PR base (`gh pr view --json baseRefName`) on the
+upstream remote, else on origin; with no PR, upstream/main, else origin/main.
+Nothing is fetched.
+
+On success it writes the marker <git common dir>/pr-gate/<HEAD sha>, with the
+date and the commands run, and prints `gate passed <sha>`. In a pr-shepherd
+run claude-publish-guard blocks a git push unless the marker for the pushed
+commit exists. The marker is not written when the checks changed the worktree
+or HEAD. On failure it prints the failing command and its last 40 lines, and
+exits 1.
+"""
+
+import os
+import shlex
+import subprocess
+import sys
+from datetime import datetime
+
+
+def git(*args):
+    r = subprocess.run(["git", *args], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def pr_base():
+    """The PR base branch name, or None when gh knows no PR here."""
+    try:
+        r = subprocess.run(["gh", "pr", "view", "--json", "baseRefName", "--jq", ".baseRefName"],
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+
+
+def base_ref():
+    """(ref, '') for the base branch, or (None, why)."""
+    name = pr_base()
+    tried = [f"{remote}/{name or 'main'}" for remote in ("upstream", "origin")]
+    for ref in tried:
+        if git("rev-parse", "--verify", "-q", f"{ref}^{{commit}}"):
+            return ref, ""
+    pr = f" (the PR base is {name})" if name else ""
+    return None, f"no base branch: {' and '.join(tried)} not found{pr}; fetch it first"
+
+
+def is_test(path):
+    name = os.path.basename(path)
+    return path.endswith(".py") and ("tests" in path.split("/")[:-1]
+                                     or name.startswith("test_"))
+
+
+def default_checks():
+    """The default commands, or a str saying why there are none to run."""
+    base, why = base_ref()
+    if not base:
+        return why
+    files = git("diff", "--name-only", "--diff-filter=d", f"{base}...HEAD").splitlines()
+    commands = []
+    if files and os.path.exists(".pre-commit-config.yaml"):
+        commands.append(["uv", "run", "pre-commit", "run", "--files", *files])
+    tests = [f for f in files if is_test(f)]
+    if tests:
+        commands.append(["uv", "run", "pytest", "-x", "-q", *tests])
+    return commands
+
+
+def main():
+    top = git("rev-parse", "--show-toplevel")
+    if not top:
+        print("pr-gate: not in a git worktree")
+        return 1
+    os.chdir(top)
+    if git("status", "--porcelain") != "":
+        print("pr-gate: the worktree has uncommitted changes; commit them first")
+        return 1
+    head = git("rev-parse", "HEAD")
+    common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    script = os.path.join(common, "pr-gate.sh")
+    commands = [["bash", script]] if os.path.isfile(script) else default_checks()
+    if isinstance(commands, str):
+        print(f"pr-gate: {commands}")
+        return 1
+    for cmd in commands:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if r.returncode != 0 and not (r.returncode == 5 and cmd[:3] == ["uv", "run", "pytest"]):
+            print(f"pr-gate: failed (exit {r.returncode}): {shlex.join(cmd)}")
+            print("\n".join(r.stdout.splitlines()[-40:]))
+            return 1
+    if git("rev-parse", "HEAD") != head or git("status", "--porcelain") != "":
+        print("pr-gate: the checks changed the worktree or HEAD; commit the changes and run "
+              "pr-gate again")
+        return 1
+    os.makedirs(os.path.join(common, "pr-gate"), exist_ok=True)
+    with open(os.path.join(common, "pr-gate", head), "w") as f:
+        f.write(f"date: {datetime.now().isoformat(timespec='seconds')}\n")
+        f.writelines(f"ran: {shlex.join(cmd)}\n" for cmd in commands)
+        if not commands:
+            f.write("ran: nothing, no changed file to check\n")
+    print(f"gate passed {head}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

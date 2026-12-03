@@ -330,6 +330,99 @@ def test_ask_becomes_a_block_in_a_shepherd_run(oss, gh_env):
     assert verdict(run_hook("gh pr ready 7", oss, dict(gh_env, PR_SHEPHERD_RUN="1"))) == "pass"
 
 
+# The push gate in unattended runs: pr-gate must have passed on the commit
+
+
+def out(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+@pytest.fixture
+def gated(tmp_path):
+    """A repository of mine on branch feat with two commits, a branch
+    `other` one commit back, and a linked worktree on branch wt."""
+    repo = make_repo(tmp_path / "gated", origin=OWN)
+    for msg in ("one", "two"):
+        git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty",
+            "-m", msg)
+    git(repo, "branch", "other", "HEAD~1")
+    git(repo, "worktree", "add", "-q", "-b", "wt", str(tmp_path / "wt"))
+    return repo
+
+
+def mark(repo, rev="HEAD"):
+    """Write the pr-gate marker for `rev`, as pr-gate does."""
+    common = Path(out(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    (common / "pr-gate").mkdir(exist_ok=True)
+    (common / "pr-gate" / out(repo, "rev-parse", rev)).write_text("2026-12-03\n")
+
+
+PUSHES = ["git push", "git push origin", "git push origin HEAD", "git push origin feat",
+          "git push -u origin feat", "git push --set-upstream origin HEAD:feat",
+          "git push origin feat:feat"]
+
+
+@pytest.mark.parametrize("cmd", PUSHES)
+def test_run_push_needs_the_gate_marker(gated, cmd):
+    result = run_hook(cmd, gated, run_env())
+    assert verdict(result) == "block", cmd
+    assert "run pr-gate first" in result.stderr
+    mark(gated)
+    assert verdict(run_hook(cmd, gated, run_env())) == "pass", cmd
+
+
+@pytest.mark.parametrize("cmd", PUSHES)
+def test_interactive_push_needs_no_marker(gated, cmd):
+    assert verdict(run_hook(cmd, gated)) == "pass", cmd
+
+
+def test_push_of_a_branch_checks_that_branch(gated):
+    mark(gated)
+    assert verdict(run_hook("git push origin other", gated, run_env())) == "block"
+    mark(gated, "other")
+    assert verdict(run_hook("git push origin other", gated, run_env())) == "pass"
+
+
+def test_push_follows_the_repository_it_runs_in(gated, tmp_path):
+    wt = tmp_path / "wt"
+    assert verdict(run_hook(f"git -C {wt} push origin wt", tmp_path, run_env())) == "block"
+    mark(wt)  # the marker lives in the common git dir of the clone
+    assert (gated / ".git" / "pr-gate" / out(wt, "rev-parse", "HEAD")).exists()
+    for cmd in (f"git -C {wt} push origin wt", f"cd {wt} && git push origin wt",
+                "git push origin wt"):
+        assert verdict(run_hook(cmd, wt if cmd.startswith("git push") else tmp_path,
+                                run_env())) == "pass", cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "git push origin HEAD~1:feat",
+    "git push origin feat~1:feat",
+    "git push origin feat^:feat",
+    "git push origin {sha}:feat",
+    "git push origin v1",
+    "git push origin feat other",
+    "git push --all origin",
+    "git push --tags origin",
+    "git push --follow-tags origin feat",
+    "git push origin refs/tags/v1",
+])
+def test_run_push_of_another_commit_is_blocked(gated, cmd):
+    git(gated, "tag", "v1", "HEAD~1")
+    for rev in ("HEAD", "HEAD~1"):
+        mark(gated, rev)
+    cmd = cmd.format(sha=out(gated, "rev-parse", "HEAD~1"))
+    assert verdict(run_hook(cmd, gated, run_env())) == "block", cmd
+
+
+def test_run_push_must_be_its_own_command(gated):
+    mark(gated)
+    cmd = "git commit -q --allow-empty -m three && git push origin feat"
+    result = run_hook(cmd, gated, run_env())
+    assert verdict(result) == "block"
+    assert "pr-gate" in result.stderr
+
+
 # Deny by default
 
 UP = "repos/example-org/GadgetPy"

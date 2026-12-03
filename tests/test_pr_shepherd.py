@@ -729,7 +729,7 @@ def test_runs_get_a_narrow_allowlist_and_cannot_edit_guard_rails(env):
     assert "`uv run pytest`, `uv run pre-commit`" in args[-1]
     # The tracker changes only through track-entry. The org file is outside
     # HOME here, and `//` starts an absolute path in a permission rule.
-    assert "Bash(track-entry:*)" in allowed
+    assert "Bash(track-entry:*)" in allowed and "Bash(pr-gate:*)" in allowed
     assert f"Edit(/{env.org})" in denied and f"Write(/{env.org})" in denied
 
 
@@ -743,6 +743,19 @@ def test_org_files_under_home_are_denied_by_their_home_path(env):
     denied = args[args.index("--disallowedTools") + 1:args.index("--")]
     assert "Edit(~/Documents/org/projects.org)" in denied
     assert "Write(~/Documents/org/projects.org)" in denied
+
+
+def test_prompts_gate_every_push(env):
+    env.run("--run-one", "reject-duplicate-dates")
+    tick(env, "- [X] decide: rename x (recommended: keep)")
+    env.run("--decisions")
+    for call in env.calls():
+        prompt = call["args"][-1]
+        assert "Before any push, run `pr-gate` in the worktree" in prompt
+        assert "If it fails, fix the cause, commit, and run it again" in prompt
+        assert "Never push without it" in prompt
+        assert "`track-entry` and `pr-gate` work" in prompt
+    assert len(env.calls()) == 2
 
 
 def test_runs_find_the_scripts_in_local_bin(env):

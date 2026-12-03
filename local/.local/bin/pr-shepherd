@@ -84,7 +84,9 @@ A run:
   decide, decided, posted, done), which refuses a closed keyword while work is
   open. The run has ~/.local/bin first on PATH. The PreToolUse hooks still
   apply, and the run has PR_SHEPHERD_RUN=1, which makes claude-publish-guard block
-  what it would ask; so the hook decides what may be pushed or posted.
+  what it would ask; so the hook decides what may be pushed or posted. It
+  also blocks a push unless pr-gate passed on the pushed commit, and the
+  prompts say to run pr-gate (allowed) before any push and fix what fails.
   When the PR branch is not in my repository, the run is told it cannot push:
   it commits locally and sets NEXT: to the push command for me. Decisions go
   into the entry as `- [ ] decide:` lines (track-entry decide) with the NEXT:
@@ -158,6 +160,7 @@ ALLOWED = [
     "Bash(uv sync:*)", "Bash(rg:*)", "Bash(ls:*)", "Bash(cat:*)",
     "Bash(head:*)", "Bash(tail:*)", "Bash(sed -n:*)", "Bash(date:*)",
     "Bash(diff:*)", "Bash(mkdir:*)", "Bash(jq:*)", "Bash(wc:*)", "Bash(track-entry:*)",
+    "Bash(pr-gate:*)",
 ]
 # Where the guard rails live: hooks, settings, scripts, units, dotfiles.
 GUARD_RAILS = ["~/.claude/**", "~/.claude-work/**", "~/.local/bin/**", "~/.config/**",
@@ -177,13 +180,15 @@ TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
 
 HOW = """How to work:
 - Nobody can answer a question or approve a prompt, and a command that needs approval is refused. If a command is refused, do not try another way: record it as a decision and stop.
-- Run one simple command per Bash call: no pipes, `;`, `&&` or `cd`. Read files with the Read and Grep tools. `git`, `gh`, `uv run pytest`, `uv run pre-commit`, `uv sync`, `rg` and `track-entry` work.
+- Run one simple command per Bash call: no pipes, `;`, `&&` or `cd`. Read files with the Read and Grep tools. `git`, `gh`, `uv run pytest`, `uv run pre-commit`, `uv sync`, `rg`, `track-entry` and `pr-gate` work.
 - Put scratch files (repro scripts, notes) under {drafts}/scratch/, never in the repository: you cannot delete files there.
 - Change the tracker entry only with `track-entry {slug} <op>`: `keyword`, `status`, `next`, `pending`, `tick`, `decide`, `decided`, `posted` and `done`; `track-entry {slug} show` prints the entry. Never edit the org files: Edit and Write are denied on them. This wins over any skill or command file that says to edit the entry by hand. Put each text in single quotes and write commands in it as =command=, never in backticks or $(...)."""
 
 RULES = HOW + """
 
 What you do on your own on this PR, which Pablo authored: commits (one per review point or decision), the push to its branch, replies on review threads, comments in the PR conversation, edits of the PR title or body, re-requesting review from past reviewers, and `gh pr ready`. Before you post any text, follow ~/.claude/oss-contributions.md: (1) check every factual claim with a command, and cut or rewrite any claim you cannot prove; (2) review the text against its style rules; (3) check the PR timeline so nothing is posted twice. Write the text to {drafts}/{slug}-<short-name>.md first and post it with `-F body=@<file>`.
+
+Before any push, run `pr-gate` in the worktree: it runs the checks on the committed branch. If it fails, fix the cause, commit, and run it again. Never push without it: in this run the hook blocks a push of a commit that pr-gate has not passed, and a push in the same call as another command.
 
 Critical decisions are for Pablo, and only these: a design choice with real tradeoffs, a scope change, disagreeing with or pushing back on a maintainer, a new issue, closing anything, and text that needs a claim no command can check. For one of these, do not wait: run `track-entry {slug} decide '<question>' --recommended '<option>'` (it adds the decide: line to Pending and points NEXT: at it), commit the local work, and do not push or post anything for this PR until it is decided, so the push, the replies and the re-request go out together. Decide everything else yourself, with the option you would recommend.
 
