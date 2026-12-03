@@ -6,7 +6,8 @@ branch (main, master, develop, gallery), exits 2 to block the tool call and
 surfaces the reason to the model. Otherwise exits 0 and prints the current
 branch so the model knows where it is committing. git commit, merge,
 cherry-pick, revert and am all count as commits, also after global options
-(git -c x=y commit, git --no-pager commit); merge --abort and --quit, and
+(git -c x=y commit, git --no-pager commit); merge --ff-only (except in a
+pr-shepherd run), merge --abort and --quit, and
 plumbing such as merge-base or commit-graph, do not.
 
 It also blocks commands that stage everything (git add -A, --all, -u, -Av,
@@ -101,9 +102,18 @@ def main() -> int:
             "Other sessions may have changes in this checkout. Stage explicit paths.\n"
         )
         return 2
-    commit = COMMIT_RE.search(cmd)
-    if not commit:
+    # A fast-forward makes no commit, it moves the branch to one that exists:
+    # fine by hand (updating main), never in a headless pr-shepherd run.
+    def fast_forward(m):
+        rest = re.split(r"&&|\|\||;|\n", cmd[m.end():])[0]
+        return m.group("cmd") == "merge" and re.search(r"--ff-only\b", rest)
+
+    found = list(COMMIT_RE.finditer(cmd))
+    if not found:
         return 0
+    commits = [m for m in found if not fast_forward(m)]
+    ff_only = not commits and not os.environ.get("PR_SHEPHERD_RUN")
+    commit = (commits or found)[0]
 
     cwd = data.get("cwd") or "."
     target = _commit_dir(cmd, cwd)
@@ -123,6 +133,10 @@ def main() -> int:
         return 0
 
     if not branch:
+        return 0
+
+    if branch in SHARED_BRANCHES and ff_only:
+        print(f"Fast-forward on branch: {branch}")
         return 0
 
     if branch in SHARED_BRANCHES:

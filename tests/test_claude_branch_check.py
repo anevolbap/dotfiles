@@ -6,6 +6,7 @@ Code sees.
 """
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -14,10 +15,12 @@ import pytest
 HOOK = Path(__file__).resolve().parents[1] / "local/.local/bin/claude-branch-check"
 
 
-def run_hook(command, cwd):
+def run_hook(command, cwd, **env):
     payload = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(cwd)}
+    environ = {k: v for k, v in os.environ.items() if k != "PR_SHEPHERD_RUN"} | env
     return subprocess.run(
-        ["python3", str(HOOK)], input=json.dumps(payload), capture_output=True, text=True
+        ["python3", str(HOOK)], input=json.dumps(payload), capture_output=True, text=True,
+        env=environ,
     )
 
 
@@ -115,3 +118,19 @@ def test_blocks_commits_on_shared_branch_in_any_form(command, repo):
 )
 def test_allows_reads_and_aborts_on_shared_branch(command, repo):
     assert run_hook(command, repo).returncode == 0
+
+
+def test_fast_forward_merge_on_shared_branch_is_allowed_by_hand(repo):
+    # Moving main to a commit that exists makes no new commit.
+    assert run_hook("git merge --ff-only feat/x", repo).returncode == 0
+    assert run_hook(f"git -C {repo} merge -q --ff-only upstream/main", repo).returncode == 0
+
+
+def test_fast_forward_merge_on_shared_branch_is_blocked_in_a_run(repo):
+    result = run_hook("git merge --ff-only feat/x", repo, PR_SHEPHERD_RUN="1")
+    assert result.returncode == 2
+
+
+def test_fast_forward_does_not_cover_a_commit_after_it(repo):
+    result = run_hook("git merge --ff-only feat/x && git commit -m y", repo)
+    assert result.returncode == 2
