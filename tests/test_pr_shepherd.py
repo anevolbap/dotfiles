@@ -273,6 +273,9 @@ class Env:
         self.api.update({
             "user": {"login": "me"},
             f"{p}/pulls/{number}": {"state": state, "merged": merged, "draft": draft,
+                             "merged_at": "2026-12-01T10:00:00Z" if merged else None,
+                             "merged_by": {"login": "maintainer"} if merged else None,
+                             "merge_commit_sha": "f00dfee" + "0" * 33 if merged else None,
                              "user": {"login": author}, "body": body,
                              "base": {"ref": "main"},
                              "head": {"sha": sha, "ref": "feat/dup-dates" if number == 7
@@ -734,36 +737,50 @@ def test_merge_updates_the_tracker_and_leaves_git_to_wt_gc(env):
     env.env["PR_SHEPHERD_ACT"] = "state"
     env.run()
     env.set_pr(state="closed", merged=True)
-    assert "ran reject-duplicate-dates (merged)" in env.run()
-    [call] = env.calls()
-    prompt = call["args"][-1]
-    assert "was merged" in prompt and "wt-gc removes the worktree" in prompt
-    assert "7 days after the merge" in prompt
-    assert "Do not run any git command that changes something" in prompt
+    assert "tracked reject-duplicate-dates (merged)" in env.run()
+    assert env.calls() == []
+    org = env.org.read_text()
+    assert "** MERGED [[https://github.com/example-org/widget-kit/pull/7]" in org
+    assert ":STATUS: merged [2026-12-01]" in org and "NEXT: wait for review." not in org
+    assert (f"- [{date.today().isoformat()}] Merged by maintainer as f00dfee; wt-gc removes "
+            "the worktree and branch after 2026-12-08.") in org
     assert env.worktree.is_dir()
-    assert "1 merged skipped" in env.run()
-    assert len(env.calls()) == 1
+    assert "0 PRs checked" in env.run()
+    assert env.org.read_text() == org
+
+
+def test_merge_with_open_boxes_keeps_the_entry_open(env):
+    env.env["PR_SHEPHERD_ACT"] = "state"
+    tick(env, "- [ ] write the docs")
+    env.run()
+    env.set_pr(state="closed", merged=True)
+    env.run()
+    org = env.org.read_text()
+    assert "** ONGOING [[https://github.com/example-org/widget-kit/pull/7]" in org
+    assert ":STATUS: PR #7 merged [2026-12-01], work left" in org
+    assert "NEXT: wait for review." in org and "Merged by maintainer" in org
 
 
 def test_merged_entry_seen_before_act_catches_up_once(env):
     env.run()
     env.set_pr(state="closed", merged=True)
     env.run()
-    assert env.calls() == []
+    assert "MERGED [[https://github.com/example-org/widget-kit/pull/7]" not in env.org.read_text()
     env.env["PR_SHEPHERD_ACT"] = "state"
-    assert "ran reject-duplicate-dates (merged)" in env.run()
+    assert "tracked reject-duplicate-dates (merged)" in env.run()
     env.run()
-    assert len(env.calls()) == 1
+    assert env.org.read_text().count("Merged by maintainer") == 1
 
 
-def test_failed_merge_run_tries_again(env):
-    env.env.update(PR_SHEPHERD_ACT="state", FAKE_CLAUDE_FAIL="1")
+def test_skipped_merge_update_tries_again(env):
+    env.env.update(PR_SHEPHERD_ACT="state", FAKE_UNSAVED="1")
     env.run()
     env.set_pr(state="closed", merged=True)
-    assert "run failed reject-duplicate-dates" in env.run()
-    del env.env["FAKE_CLAUDE_FAIL"]
-    assert "ran reject-duplicate-dates" in env.run()
-    assert len(env.calls()) == 2
+    assert "skipped reject-duplicate-dates (merged): unsaved changes" in env.run()
+    del env.env["FAKE_UNSAVED"]
+    assert "tracked reject-duplicate-dates" in env.run()
+    env.run()
+    assert env.org.read_text().count("Merged by maintainer") == 1
 
 
 def test_close_without_merge_is_critical_and_never_runs(env):
@@ -776,13 +793,12 @@ def test_close_without_merge_is_critical_and_never_runs(env):
     assert line.startswith("-u critical pr-shepherd: reject-duplicate-dates closed without merge")
 
 
-def test_merge_run_works_without_the_worktree(env):
+def test_merge_update_works_without_the_worktree(env):
     env.env["PR_SHEPHERD_ACT"] = "state"
     env.run()
     git("-C", str(env.worktree), "worktree", "remove", str(env.worktree))
     env.set_pr(state="closed", merged=True)
-    assert "ran reject-duplicate-dates (merged)" in env.run()
-    assert env.calls()[0]["cwd"] == str(env.org.parent)
+    assert "tracked reject-duplicate-dates (merged)" in env.run()
 
 
 # Who can start a run
@@ -847,7 +863,7 @@ def test_merge_of_someone_elses_pr_still_updates_the_tracker(env):
     env.set_pr(author="someone", head_owner="someone")
     env.run()
     env.set_pr(author="someone", head_owner="someone", state="closed", merged=True)
-    assert "ran reject-duplicate-dates (merged)" in env.run()
+    assert "tracked reject-duplicate-dates (merged)" in env.run()
 
 
 def test_decisions_skip_a_pr_by_someone_else(env):
@@ -919,22 +935,16 @@ def test_prompts_update_the_tracker_only_through_track_entry(env):
     env.run("--run-one", "reject-duplicate-dates")
     tick(env, "- [X] decide: rename x (recommended: keep)")
     env.run("--decisions")
-    env.run()
-    env.set_pr(state="closed", merged=True)
-    env.run()
     prompts = [call["args"][-1] for call in env.calls()]
-    assert len(prompts) == 3
+    assert len(prompts) == 2
     for prompt in prompts:
         assert "only with `track-entry reject-duplicate-dates <op>`" in prompt
         assert "The org files are read-only here" in prompt
         assert "=command=" in prompt  # no backticks or $( in the text
-    run, decide, merge = prompts
-    for prompt in (run, decide):
         assert "`track-entry reject-duplicate-dates decide '<question>' --recommended" in prompt
         assert "`track-entry reject-duplicate-dates approve <file> '<what>'`" in prompt
         assert "`track-entry reject-duplicate-dates done '<what you did" in prompt
         assert "`decided`" not in prompt and "`posted`" not in prompt
-    assert "track skill" not in merge
 
 
 @pytest.mark.parametrize("hooks", [
@@ -978,21 +988,6 @@ def test_open_decide_line_holds_poll_runs(env):
 
 
 # Poll loop and tracker
-
-
-def test_merge_prompt_keeps_the_entry_open_when_work_is_left(env):
-    env.env["PR_SHEPHERD_ACT"] = "state"
-    env.run()
-    env.set_pr(state="closed", merged=True)
-    env.run()
-    prompt = env.calls()[0]["args"][-1]
-    assert ("run `track-entry reject-duplicate-dates next --clear`, then "
-            "`track-entry reject-duplicate-dates status 'merged [<mergedAt date>]'`, then "
-            "`track-entry reject-duplicate-dates keyword MERGED`") in prompt
-    assert "keep the heading keyword" in prompt
-    assert "status 'PR #7 merged [<mergedAt date>], <what is left>'" in prompt
-    assert "Never add a decide: line about the keyword." in prompt
-    assert "`track-entry reject-duplicate-dates pending 'add a follow-up entry for" in prompt
 
 
 def test_skipped_run_does_not_use_a_slot(env):

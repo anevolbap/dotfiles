@@ -27,13 +27,16 @@ fetched is reported and keeps its last state. A PR already seen as merged is
 not fetched again. PRs are fetched in parallel.
 
 Merges and closes:
-- my PR merged, with "state" in PR_SHEPHERD_ACT: a headless run that only
-  updates the tracker entry (:STATUS:, Done: line, a Pending box for a
-  follow-up issue; MERGED only when no work is left in the entry). It touches
-  no git state: wt-gc
-  removes the worktree and branch WT_GC_MERGED_DAYS days (default 7) after
-  the merge. A merged PR whose update has not run yet (seen before "state"
-  was in ACT, or while the entry was PAUSED) gets it on the next poll;
+- a merged PR whose entry has a :BRANCH:, with "state" in PR_SHEPHERD_ACT:
+  the poller updates the entry itself, no run. With no open box in the
+  entry's body: `next --clear`, :STATUS: merged [<merge date>] and keyword
+  MERGED; with an open box: :STATUS: PR #<N> merged [<date>], work left.
+  Then a Done: line: "Merged by <login> as <sha7>; wt-gc removes the
+  worktree and branch after <merge date + WT_GC_MERGED_DAYS (default 7)>".
+  It touches no git state. An update that is skipped (unsaved org file) or
+  fails is tried again on the next poll, with one notification per reason.
+  A merged PR whose update has not run yet (seen before "state" was in ACT,
+  or while the entry was PAUSED) gets it on the next poll;
 - my PR merged without "state" in ACT, a merged review entry (no :BRANCH:),
   or a PAUSED entry: a notification naming the command to run;
 - closed without merge: a critical notification, never a run.
@@ -69,8 +72,8 @@ A run:
   never merges or rebases main. When it could not, it tells the run why
   (local commits not in the PR head are left alone);
 - is skipped when Emacs has unsaved changes in the entry's org file, when
-  another run holds the slug's lock, or (except the merge update) when the
-  worktree has uncommitted changes or a process has its cwd in it;
+  another run holds the slug's lock, or when the worktree has uncommitted
+  changes or a process has its cwd in it;
 - is skipped, with a critical notification, unless {config}/settings.json
   runs both claude-publish-guard and claude-branch-check as PreToolUse hooks
   for Bash;
@@ -304,21 +307,6 @@ Follow {config}/commands/resume-entry.md with the argument "{slug}". You are in 
 
 """ + RULES
 
-MERGE_PROMPT = """You run unattended, started by pr-shepherd: {repo}#{number}, tracked as "{slug}", was merged.
-
-Update only that tracker entry, with `track-entry {slug} <op>`. Git cleanup is not yours: wt-gc removes the worktree and the local branch {keep_days} days after the merge. Do not run any git command that changes something, and do not post, comment or create anything on GitHub.
-
-1. Check the merge: `gh pr view {number} -R {repo} --json state,mergedAt,mergedBy,mergeCommit`. If the state is not MERGED, change nothing and say so.
-2. Read the last comments of the PR (`gh api repos/{repo}/issues/{number}/comments`). If a maintainer names a follow-up issue, run `track-entry {slug} pending 'add a follow-up entry for <issue url>, with :PARENT: {slug}'`: Pablo adds the entry, and the box is work left.
-3. Tick the Pending boxes the merge finished (`track-entry {slug} tick '<part of the box>'`). Leave a box open only for real work left after the merge.
-4. If nothing is left in the entry (no open box, and NEXT: names no later work): run `track-entry {slug} next --clear`, then `track-entry {slug} status 'merged [<mergedAt date>]'`, then `track-entry {slug} keyword MERGED`. track-entry refuses MERGED while a box is open or a NEXT: line is left.
-5. If work is left (an open box, or a NEXT: that names later work): keep the heading keyword, run `track-entry {slug} status 'PR #{number} merged [<mergedAt date>], <what is left>'`, and keep NEXT: on that work (`track-entry {slug} next '<the work>'`). Never add a decide: line about the keyword.
-6. Add a dated Done: line: `track-entry {slug} done 'Merged by <login> as <short merge commit>; wt-gc removes the worktree and branch after <mergedAt date + {keep_days} days>.'`
-
-""" + HOW + """
-
-End with one line of at most 120 characters that says what you did."""
-
 def open_entries(paths):
     """Open entries with a :SLUG: and a GitHub :PR:, as dicts."""
     found = []
@@ -327,7 +315,7 @@ def open_entries(paths):
             lines = open(path).read().split("\n")
         except OSError:
             continue
-        props, keyword, ticked, open_items = {}, None, [], []
+        props, keyword, ticked, open_items, boxes = {}, None, [], [], 0
         for line in lines + ["* end"]:
             if re.match(r"^\*+ ", line):
                 m = PR_RE.search(props.get("PR", ""))
@@ -335,10 +323,11 @@ def open_entries(paths):
                     found.append({"slug": props["SLUG"], "repo": m.group(1),
                                   "number": m.group(2), "branch": props.get("BRANCH", ""),
                                   "org": path, "ticked": ticked, "open_items": open_items,
-                                  "paused": keyword == "PAUSED"})
+                                  "boxes": boxes, "paused": keyword == "PAUSED"})
                 m = OPEN_RE.match(line)
-                props, keyword, ticked, open_items = {}, m and m.group(1), [], []
+                props, keyword, ticked, open_items, boxes = {}, m and m.group(1), [], [], 0
                 continue
+            boxes += bool(re.match(r"^\s*- \[ \] ", line))
             if TICKED_RE.match(line):
                 ticked.append(line.strip())
             elif OPEN_ITEM_RE.match(line):
@@ -937,30 +926,26 @@ def over_cap():
     return True
 
 
-def run_entry(entry, trigger, ticked=None, merged=False, pr=None, me=None):
+def run_entry(entry, trigger, ticked=None, pr=None, me=None):
     """Start one headless run for the entry; `ticked` are the ticked lines
-    it handles (one run per set of them); with `merged`, only update the
-    tracker after the merge. `pr` (from fetch) and `me` come from the
-    poll; without them the PR is read from GitHub. Returns (status, message):
+    it handles (one run per set of them). `pr` (from fetch) and `me` come
+    from the poll; without them the PR is read from GitHub. Returns (status, message):
     "ok", "failed" (claude ran and failed or timed out) or "skipped" (claude
     did not start)."""
     slug = entry["slug"]
     if not entry["branch"]:
         return "skipped", "no :BRANCH: in the entry"
     worktree = find_worktree(entry["branch"])
-    if not worktree and merged:
-        worktree = os.path.dirname(entry["org"])  # the tracker update needs no checkout
     if not worktree:
         return "skipped", f"no worktree has {entry['branch']} checked out"
-    if not merged:
-        if pr is None:
-            try:
-                me = gh("user", ".login")[0]
-                pr = pull(entry["repo"], entry["number"])
-            except (RuntimeError, IndexError, ValueError, subprocess.SubprocessError) as e:
-                return "skipped", f"cannot read the PR on GitHub: {e}"
-        if pr["author"] != me:
-            return "skipped", f"the PR is by {pr['author']}, not by me"
+    if pr is None:
+        try:
+            me = gh("user", ".login")[0]
+            pr = pull(entry["repo"], entry["number"])
+        except (RuntimeError, IndexError, ValueError, subprocess.SubprocessError) as e:
+            return "skipped", f"cannot read the PR on GitHub: {e}"
+    if pr["author"] != me:
+        return "skipped", f"the PR is by {pr['author']}, not by me"
     if org_unsaved(entry["org"]):
         return "skipped", f"unsaved changes in {os.path.basename(entry['org'])}, save it"
     config = f"{HOME}/.claude-work" if entry["org"].endswith("work.org") else f"{HOME}/.claude"
@@ -968,7 +953,7 @@ def run_entry(entry, trigger, ticked=None, merged=False, pr=None, me=None):
     if missing:
         return "skipped", (f"{HOOKS_MISSING}: {' and '.join(missing)} not a PreToolUse hook "
                            f"for Bash in {config}/settings.json")
-    reason = "" if merged else busy(worktree)
+    reason = busy(worktree)
     if reason:
         return "skipped", reason
     os.makedirs(LOCKS, exist_ok=True)
@@ -979,18 +964,13 @@ def run_entry(entry, trigger, ticked=None, merged=False, pr=None, me=None):
             return "skipped", "another run holds the lock"
         if ticked and load(TRIED).get(slug) == ticked:
             return "skipped", "a run already handled these ticked lines"
-        note = None if merged else sync_worktree(worktree, entry["repo"], entry["number"],
-                                                 pr["sha"])
+        note = sync_worktree(worktree, entry["repo"], entry["number"], pr["sha"])
         if note:
             trigger = f"{trigger}. {note}"
         drafts = os.path.join(DRAFTS, slug)
         prepare(worktree, drafts)
-        if merged:
-            prompt = MERGE_PROMPT.format(repo=entry["repo"], number=entry["number"], slug=slug,
-                                         keep_days=KEEP_DAYS, drafts=drafts)
-        else:
-            prompt = PROMPT.format(trigger=trigger, repo=entry["repo"], number=entry["number"],
-                                   config=config, slug=slug, worktree=worktree, drafts=drafts)
+        prompt = PROMPT.format(trigger=trigger, repo=entry["repo"], number=entry["number"],
+                               config=config, slug=slug, worktree=worktree, drafts=drafts)
         dirs = sorted({os.path.dirname(p) for p in ORG_FILES} | {config, drafts})
         claude = [CLAUDE, "-p", "--name", slug, "--permission-mode", "dontAsk",
                   "--max-budget-usd", BUDGET, "--output-format", "json",
@@ -1020,7 +1000,7 @@ def run_entry(entry, trigger, ticked=None, merged=False, pr=None, me=None):
             out = {}
         ok = r is not None and r.returncode == 0 and not out.get("is_error")
         published, alarm = "", False
-        if ok and not merged:
+        if ok:
             published, alarm, _ = publish(entry, worktree, config, drafts, me)
         elif os.path.lexists(os.path.join(drafts, "publish.json")):
             published, alarm = "not published: the run failed", True
@@ -1049,10 +1029,38 @@ def run_entry(entry, trigger, ticked=None, merged=False, pr=None, me=None):
 
 
 def merge_due(entry, old):
-    """True when a merged PR of mine still needs its tracker update: "state"
-    is in ACT, the entry is not PAUSED and no merge run has finished for it."""
+    """True when a merged PR still needs its tracker update: the entry has a
+    :BRANCH:, "state" is in ACT, the entry is not PAUSED and no update has
+    finished for it."""
     return (bool(entry["branch"]) and "state" in ACT and not entry["paused"]
             and old is not None and not old.get("tracked"))
+
+
+def merge_update(entry):
+    """Update the entry of a merged PR without a run: MERGED when its body
+    has no open box, else a status that says work is left; then a dated
+    Done: line. (status, message): "ok", "skipped" or "failed"."""
+    if org_unsaved(entry["org"]):
+        return "skipped", f"unsaved changes in {os.path.basename(entry['org'])}, save it"
+    try:
+        at, by, sha = (gh(f"repos/{entry['repo']}/pulls/{entry['number']}",
+                          '[.merged_at // "", .merged_by.login // "", .merge_commit_sha // ""]'
+                          " | @tsv")[0].split("\t") + ["", ""])[:3]
+    except (RuntimeError, IndexError, subprocess.SubprocessError) as e:
+        return "skipped", f"cannot read the merge on GitHub: {e}"
+    day = at[:10] or datetime.date.today().isoformat()
+    gc = datetime.date.fromisoformat(day) + datetime.timedelta(days=int(KEEP_DAYS))
+    if entry["boxes"]:
+        ops = [["status", f"PR #{entry['number']} merged [{day}], work left"]]
+    else:
+        ops = [["next", "--clear"], ["status", f"merged [{day}]"], ["keyword", "MERGED"]]
+    ops.append(["done", f"Merged by {by or 'someone'} as {sha[:7] or 'an unknown commit'}; "
+                f"wt-gc removes the worktree and branch after {gc.isoformat()}."])
+    for op in ops:  # the Done: line last: a retry after a failure does not repeat it
+        failed = track(entry["slug"], *op)
+        if failed:
+            return "failed", f"track-entry {op[0]} failed: {failed}"
+    return "ok", "work left in the entry" if entry["boxes"] else "entry MERGED"
 
 
 def run_one(slug):
@@ -1232,7 +1240,7 @@ def main(argv):
         results = list(pool.map(attempt, todo))
     n_changed = n_errors = n_runs = 0
 
-    def try_run(entry, old, new, trigger, merged=False):
+    def try_run(entry, old, new, trigger):
         """Start a run for the change; returns what to store for the PR: the
         new state once the change is handled, else the old one."""
         nonlocal n_runs
@@ -1242,7 +1250,7 @@ def main(argv):
         if held:
             print(f"skip {slug} ({trigger}): {held}, the next poll tries again")
             return keep(old, new)
-        status, msg = run_entry(entry, trigger, merged=merged, pr=new, me=me)
+        status, msg = run_entry(entry, trigger, pr=new, me=me)
         if status == "skipped":
             print(f"skipped {slug} ({trigger}): {msg}")
             if old.get("skipped") != msg:
@@ -1257,7 +1265,7 @@ def main(argv):
         if status == "failed":
             notify(f"pr-shepherd: {slug}", f"gave up after {TRIES} tries: {trigger}",
                    urgent=True)
-        return dict(new, tracked=True) if merged else new
+        return new
 
     for entry, new in results:
         save(STATE, seen)  # what is done is kept, even if a later run never ends
@@ -1279,7 +1287,17 @@ def main(argv):
             n_changed += not found
         if new["state"] == "merged" and merge_due(entry, old):
             n_changed += bool(found)
-            seen[key] = try_run(entry, old, new, "merged", merged=True)
+            status, msg = merge_update(entry)
+            if status == "ok":
+                print(f"tracked {slug} (merged): {msg}")
+                notify(f"pr-shepherd: {slug}", f"merged, {msg}")
+                seen[key] = dict(new, tracked=True)
+                continue
+            print(f"skipped {slug} (merged): {msg}")
+            if old.get("skipped") != msg:
+                notify(f"pr-shepherd: {slug}", f"merge update {status}: {msg}",
+                       urgent=status == "failed")
+            seen[key] = keep(old, new, skipped=msg)
             continue
         if found:
             n_changed += 1
