@@ -99,6 +99,36 @@ A run:
   line pointing at them;
 - ends with a desktop notification. The session keeps the slug as its name.
 
+Publishing: a run never pushes or posts. It lists what should go out in
+<drafts>/<slug>/publish.json:
+
+    {"push": true, "replies": [{"comment_id": 123, "file": "reply.md"}],
+     "comments": [{"file": "comment.md"}], "body": {"file": "body.md"},
+     "rerequest": true, "ready": true}
+
+After a run that ended well, the poller (still holding the slug's lock)
+publishes it, or nothing:
+- nothing while the entry has an open decide: or approve: line;
+- nothing unless the PR is open and mine, the keys are only these, each file
+  is a regular file in <drafts>/<slug>/ (no symlink, 1 to 60000 bytes of
+  UTF-8) and each comment_id starts a review thread of the PR;
+- push: nothing unless the PR branch is the entry's :BRANCH:, is in my
+  repository and is checked out in the worktree. The poller fetches the PR
+  base from GitHub, runs pr-gate on HEAD in a sandbox of its own (unit
+  pr-shepherd-gate-<slug>, PR_GATE_BASE set to the fetched base, only the
+  worktree and .git/pr-gate writable, output in <drafts>/<slug>/gate.log)
+  and pushes HEAD to https://github.com/<head repo>.git refs/heads/<branch>,
+  without hooks, only after `gate passed <sha>`;
+- then the replies, the comments and the body, each sent with
+  `gh api -F body=@-` from the text it checked. A text is skipped when the
+  sha256 of the method, endpoint and text is in posted.json (next to
+  seen.json) or the same text is already on the thread, the conversation or
+  the body; then the re-request to the past reviewers from the project, and
+  `gh pr ready` for a draft.
+What went out becomes one `published: ...` Done: line (track-entry done)
+and ends the summary. A refusal or a failure sends a critical notification
+with the reason. publish.json is then kept as publish.last.json.
+
 Ticked decisions: a run may leave `- [ ] decide: <question> (recommended:
 <option>)` lines in an entry. Ticking one and saving the org file starts
 `--decisions` (pr-shepherd-decisions.path), which runs each entry that has
@@ -108,10 +138,9 @@ has left, so a decision skipped because the org file was unsaved or the lock
 was held runs without another save. A skipped decision run notifies once per
 reason for the same ticked lines. A ticked decide: means the recommended
 option, unless the line says (chose: ...); a ticked approve: means post that
-draft. Runs post on PRs I authored on their own (replies, comments, title and
-body edits) after checking every claim with a command, the style rules and
-the timeline; drafts are kept under ~/.local/state/pr-shepherd/drafts. Only
-critical decisions (tradeoffs, scope, pushing back, new issues, closing,
+draft. Runs write their texts after checking every claim with a command and
+the style rules; drafts are kept under ~/.local/state/pr-shepherd/drafts.
+Only critical decisions (tradeoffs, scope, pushing back, new issues, closing,
 unprovable claims) become decide: lines, and while one is open nothing for
 that PR is pushed or posted. A run that leaves a decide: or approve: line open
 sends a critical notification, which stays on screen. The same ticked lines
@@ -126,9 +155,11 @@ PR_SHEPHERD_CLAUDE and PR_SHEPHERD_TIMEOUT (seconds) override the inputs
 import datetime
 import fcntl
 import glob
+import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -144,6 +175,7 @@ DRAFTS = os.path.join(os.path.dirname(STATE), "drafts")
 TRIED = os.path.join(os.path.dirname(STATE), "decisions.json")
 COST = os.path.join(os.path.dirname(STATE), "cost.json")
 NO_GH = os.path.join(os.path.dirname(STATE), "no-gh")  # the empty GH_CONFIG_DIR of runs
+LEDGER = os.path.join(os.path.dirname(STATE), "posted.json")  # sha256 of each text posted
 HERE = os.path.dirname(os.path.realpath(__file__))
 TRACK_ENTRY = os.path.join(HERE, "track-entry")
 DAILY_USD = float(os.environ.get("PR_SHEPHERD_DAILY_USD", "10"))
@@ -158,6 +190,8 @@ BUDGET = "5"
 TIMEOUT = int(os.environ.get("PR_SHEPHERD_TIMEOUT", 45 * 60))
 TRIES = 2  # failed runs for one change before it is recorded as seen
 HOOKS_MISSING = "guard hooks missing"
+MANIFEST_KEYS = {"push", "replies", "comments", "body", "rerequest", "ready"}
+MAX_TEXT = 60000  # bytes of one text to post
 
 OPEN_RE = re.compile(r"^\*+ (TODO|ONGOING|PAUSED) ")
 PR_RE = re.compile(r"github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)")
@@ -222,13 +256,17 @@ HOW = """How to work:
 
 RULES = HOW + """
 
-What you do on your own on this PR, which Pablo authored: commits (one per review point or decision), the push to its branch, replies on review threads, comments in the PR conversation, edits of the PR title or body, re-requesting review from past reviewers, and `gh pr ready`. Before you post any text, follow ~/.claude/oss-contributions.md: (1) check every factual claim with a command, and cut or rewrite any claim you cannot prove; (2) review the text against its style rules; (3) check the PR timeline so nothing is posted twice. Write the text to {drafts}/{slug}-<short-name>.md first and post it with `-F body=@<file>`.
+You never push or post. On this PR, which Pablo authored, you commit locally (one commit per review point or decision) and list what should go out in {drafts}/publish.json. When the run ends, pr-shepherd checks that file, runs pr-gate (pre-commit and the tests of the changed files) on the committed branch, and only when it passes pushes the branch and posts the texts. So leave the worktree committed and clean, and run the tests before you finish. The format, every key optional:
 
-Before any push, run `pr-gate` in the worktree: it runs the checks on the committed branch. If it fails, fix the cause, commit, and run it again. Never push without it: in this run the hook blocks a push of a commit that pr-gate has not passed, and a push in the same call as another command.
+{{"push": true, "replies": [{{"comment_id": 123, "file": "reply-1.md"}}], "comments": [{{"file": "comment.md"}}], "body": {{"file": "body.md"}}, "rerequest": true, "ready": true}}
 
-Critical decisions are for Pablo, and only these: a design choice with real tradeoffs, a scope change, disagreeing with or pushing back on a maintainer, a new issue, closing anything, and text that needs a claim no command can check. For one of these, do not wait: run `track-entry {slug} decide '<question>' --recommended '<option>'` (it adds the decide: line to Pending and points NEXT: at it), commit the local work, and do not push or post anything for this PR until it is decided, so the push, the replies and the re-request go out together. Decide everything else yourself, with the option you would recommend.
+"push" pushes the branch, "replies" answer review threads (comment_id is the id of the first comment of the thread), "comments" go to the PR conversation, "body" replaces the PR description (null keeps it), "rerequest" asks the past reviewers for a new review and "ready" marks a draft PR ready. Each file is a path relative to {drafts}: plain text, at most 60000 bytes. A text already on the PR is not posted again. Write no publish.json when nothing should go out.
 
-At the end, update the entry: `track-entry {slug} status '<where it stands>'`, `track-entry {slug} next '<next action>'` and `track-entry {slug} done '<what you did and posted (links), with the proof commands>'`. End with one line of at most 120 characters that says what you did."""
+Before you write any text, follow ~/.claude/oss-contributions.md: (1) check every factual claim with a command, and cut or rewrite any claim you cannot prove; (2) review the text against its style rules; (3) make sure it does not repeat what is already on the PR.
+
+Critical decisions are for Pablo, and only these: a design choice with real tradeoffs, a scope change, disagreeing with or pushing back on a maintainer, a new issue, closing anything, and text that needs a claim no command can check. For one of these, do not wait: run `track-entry {slug} decide '<question>' --recommended '<option>'` (it adds the decide: line to Pending and points NEXT: at it) and commit the local work. While a decide: line is open, pr-shepherd publishes nothing for this PR, so the push, the replies and the re-request go out together once it is decided. Decide everything else yourself, with the option you would recommend.
+
+At the end, update the entry: `track-entry {slug} status '<where it stands>'`, `track-entry {slug} next '<next action>'` and `track-entry {slug} done '<what you did and what publish.json lists, with the proof commands>'`. End with one line of at most 120 characters that says what you did."""
 
 PROMPT = """You run unattended, started by pr-shepherd.
 
@@ -325,14 +363,15 @@ def ci_result(repo, sha):
 
 
 def pull(repo, number):
-    """State ("merged" once merged), draft, head sha, author and head
-    repository owner of a PR."""
-    state, merged, draft, sha, author, head_owner = gh(
+    """State ("merged" once merged), draft, head sha, author, head repository
+    (owner and full name), head branch and base branch of a PR."""
+    state, merged, draft, sha, author, head_owner, head_repo, head_ref, base_ref = gh(
         f"repos/{repo}/pulls/{number}",
-        '[.state, .merged, .draft, .head.sha, .user.login, .head.repo.owner.login // ""]'
-        " | @tsv")[0].split("\t")
+        '[.state, .merged, .draft, .head.sha, .user.login, .head.repo.owner.login // "",'
+        ' .head.repo.full_name // "", .head.ref, .base.ref] | @tsv')[0].split("\t")
     return {"state": "merged" if merged == "true" else state, "draft": draft == "true",
-            "sha": sha, "author": author, "head_owner": head_owner}
+            "sha": sha, "author": author, "head_owner": head_owner, "head_repo": head_repo,
+            "head_ref": head_ref, "base_ref": base_ref}
 
 
 def people(path, me, field):
@@ -530,10 +569,13 @@ def replay(slug, queue):
     """Apply the tracker ops the run queued, since it cannot write the org
     files, with the limits of a run; returns the ops that failed."""
     try:
-        with open(queue) as f:
+        with os.fdopen(os.open(queue, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
             lines = f.read().splitlines()
+    except (OSError, ValueError):
+        lines = None
+    if os.path.lexists(queue):
         os.remove(queue)
-    except OSError:
+    if lines is None:
         return []
     env = dict(os.environ, PR_SHEPHERD_RUN="1", PR_SHEPHERD_SLUG=slug)
     env.pop("TRACK_ENTRY_QUEUE", None)
@@ -551,6 +593,221 @@ def replay(slug, queue):
         if r.returncode != 0:
             failed.append(f"{op[1]}: {(r.stderr.strip().splitlines() or ['failed'])[-1]}")
     return failed
+
+
+class Refused(Exception):
+    """publish.json, the PR or the branch does not allow publishing."""
+
+
+def draft_text(drafts, name):
+    """The text of the file `name` in `drafts` (or a folder in it): a regular
+    file, no symlink on the way, 1 to MAX_TEXT bytes of UTF-8 that is not
+    blank."""
+    base = os.path.realpath(drafts)
+    path = os.path.normpath(os.path.join(base, name)) if isinstance(name, str) and name else ""
+    if not path.startswith(base + "/") or os.path.realpath(path) != path:
+        raise Refused(f"{name}: not a file in {drafts}")
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            raise Refused(f"{name}: not a regular file")
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:
+            data = f.read(MAX_TEXT + 1)
+    except OSError as e:
+        raise Refused(f"{name}: {e.strerror}")
+    if len(data) > MAX_TEXT:
+        raise Refused(f"{name}: more than {MAX_TEXT} bytes")
+    try:
+        text = data.decode()
+    except UnicodeDecodeError:
+        raise Refused(f"{name}: not UTF-8 text")
+    if not text.strip():
+        raise Refused(f"{name}: empty")
+    return text
+
+
+def read_manifest(drafts, threads):
+    """The checked publish.json: (push, posts, rerequest, ready), posts as
+    (what, review comment id or None, file name, text). `threads` holds the
+    ids of the review threads of the PR."""
+    try:
+        m = json.loads(draft_text(drafts, "publish.json"))
+    except ValueError as e:
+        raise Refused(f"publish.json: {e}")
+    if not isinstance(m, dict) or set(m) - MANIFEST_KEYS:
+        raise Refused("publish.json: not an object with only the keys "
+                      + ", ".join(sorted(MANIFEST_KEYS)))
+    flags = [m.get(k, False) for k in ("push", "rerequest", "ready")]
+    if not all(isinstance(f, bool) for f in flags):
+        raise Refused("publish.json: push, rerequest and ready must be true or false")
+
+    def items(key, fields):
+        value = m.get(key) or []
+        if key == "body":
+            value = [value] if value else []
+        if not (isinstance(value, list)
+                and all(isinstance(x, dict) and set(x) == fields for x in value)):
+            raise Refused(f"publish.json: {key} must hold objects with {', '.join(sorted(fields))}")
+        return value
+    posts = []
+    for x in items("replies", {"comment_id", "file"}):
+        cid = x["comment_id"]
+        if type(cid) is not int or cid not in threads:
+            raise Refused(f"publish.json: {cid!r} is not a review comment of this PR")
+        posts.append(("reply", cid, x["file"], draft_text(drafts, x["file"])))
+    for x in items("comments", {"file"}):
+        posts.append(("comment", None, x["file"], draft_text(drafts, x["file"])))
+    for x in items("body", {"file"}):
+        posts.append(("body", None, x["file"], draft_text(drafts, x["file"])))
+    return flags[0], posts, flags[1], flags[2]
+
+
+def write_new(path, text):
+    """Write `path` as a new file, never through a symlink a run left there."""
+    if os.path.lexists(path):
+        os.remove(path)
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600),
+                   "w") as f:
+        f.write(text)
+
+
+def gate_and_push(entry, worktree, config, drafts, pr):
+    """Run pr-gate on HEAD of the worktree in a sandbox, against the base
+    branch fetched from GitHub, then push HEAD to the PR branch; the sha."""
+    branch, slug = entry["branch"], entry["slug"]
+
+    def git(*args):
+        return subprocess.run([*SAFE_GIT, "-C", worktree, *args], capture_output=True, text=True)
+    if pr["head_owner"] != pr["me"]:
+        raise Refused(f"the branch is in {pr['head_repo'] or 'a deleted repository'}, not in "
+                      "my repositories; push it yourself")
+    if pr["head_ref"] != branch:
+        raise Refused(f"the PR branch is {pr['head_ref']}, not {branch}")
+    if git("symbolic-ref", "-q", "HEAD").stdout.strip() != f"refs/heads/{branch}":
+        raise Refused(f"the worktree is not on {branch}")
+    if git("fetch", "-q", f"https://github.com/{entry['repo']}.git",
+           pr["base_ref"]).returncode != 0:
+        raise Refused(f"git fetch of the base branch {pr['base_ref']} failed")
+    base = git("rev-parse", "FETCH_HEAD").stdout.strip()
+    sha = git("rev-parse", "HEAD").stdout.strip()
+    unit = f"pr-shepherd-gate-{slug}"
+    env = {"PR_GATE_BASE": base, "PATH": f"{HOME}/.local/bin:{os.environ.get('PATH', '')}"}
+    try:
+        r = subprocess.run(sandboxed([os.path.join(HERE, "pr-gate")], worktree,
+                                     sandbox(worktree, config, drafts, gate=True), env, unit),
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                           timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        stop(unit)
+        raise Refused("pr-gate timed out")
+    write_new(os.path.join(drafts, "gate.log"), r.stdout)
+    lines = r.stdout.strip().splitlines()
+    if r.returncode != 0 or lines[-1:] != [f"gate passed {sha}"]:
+        failed = next((x for x in lines if x.startswith("pr-gate:")), lines[-1] if lines else "")
+        raise Refused(f"pr-gate failed ({failed[:200]}), see {drafts}/gate.log")
+    if git("rev-parse", "HEAD").stdout.strip() != sha:
+        raise Refused("HEAD moved while pr-gate ran")
+    r = git("push", "--no-verify", "-q", f"https://github.com/{pr['head_repo']}.git",
+            f"{sha}:refs/heads/{branch}")
+    if r.returncode != 0:
+        raise Refused(f"git push failed: {(r.stderr.strip().splitlines() or [''])[-1]}")
+    return sha
+
+
+def post(method, path, text):
+    """Send `text` as the body field (read from stdin); the URL GitHub gives."""
+    r = subprocess.run(["gh", "api", "-X", method, path, "-F", "body=@-", "--jq", ".html_url"],
+                       input=text, capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr.strip().splitlines() or [f"gh api {path} failed"])[-1])
+    return r.stdout.strip()
+
+
+def track(slug, *args):
+    """A tracker op by the poller itself, outside any run."""
+    env = {k: v for k, v in os.environ.items() if k not in ("PR_SHEPHERD_RUN", "TRACK_ENTRY_QUEUE")}
+    r = subprocess.run([TRACK_ENTRY, slug, *args], env=env, capture_output=True, text=True,
+                       timeout=120)
+    return "" if r.returncode == 0 else (r.stderr.strip().splitlines() or ["failed"])[-1]
+
+
+def publish(entry, worktree, config, drafts, me):
+    """Push and post what the run listed in <drafts>/publish.json, after
+    checking it, the PR and the entry. Returns (note for the summary, True
+    when it needs me); ("", False) when the run listed nothing."""
+    path = os.path.join(drafts, "publish.json")
+    if not os.path.lexists(path):
+        return "", False
+    slug, repo, number = entry["slug"], entry["repo"], entry["number"]
+    done, skipped = [], []
+    try:
+        if [e for e in open_entries(ORG_FILES) if e["slug"] == slug and e["open_items"]]:
+            return "nothing published while a decide: or approve: line is open", True
+        pr = dict(pull(repo, number), me=me)
+        if pr["state"] != "open" or pr["author"] != me:
+            raise Refused(f"the PR is {pr['state']} and by {pr['author']}")
+        threads = {}
+        for row in gh(f"repos/{repo}/pulls/{number}/comments?per_page=100",
+                      "[.[] | [.id, .in_reply_to_id, .body]] | .[] | @json"):
+            cid, parent, body = json.loads(row)
+            threads.setdefault(parent or cid, []).append(body.strip())
+        push, posts, rerequest, ready = read_manifest(drafts, threads)
+        comments = [(json.loads(x) or "").strip() for x in
+                    gh(f"repos/{repo}/issues/{number}/comments?per_page=100", ".[].body | @json")]
+        if push:
+            sha = gate_and_push(entry, worktree, config, drafts, pr)
+            done.append(f"pushed {sha[:7]} to {entry['branch']}")
+        posted = load(LEDGER)
+        for what, cid, name, text in posts:
+            if what == "reply":
+                method, endpoint = "POST", f"repos/{repo}/pulls/{number}/comments/{cid}/replies"
+                on_pr = threads[cid]
+            elif what == "comment":
+                method, endpoint, on_pr = "POST", f"repos/{repo}/issues/{number}/comments", comments
+            else:
+                method, endpoint = "PATCH", f"repos/{repo}/pulls/{number}"
+                on_pr = [(json.loads(gh(endpoint, ".body | @json")[0]) or "").strip()]
+            key = hashlib.sha256(f"{method} {endpoint}\n{text}".encode()).hexdigest()
+            if key in posted or text.strip() in on_pr:
+                skipped.append(f"{name} already posted")
+                continue
+            url = post(method, endpoint, text)
+            posted[key] = {"date": datetime.date.today().isoformat(), "slug": slug, "url": url}
+            update(LEDGER, lambda d: d.update({key: posted[key]}))
+            done.append(f"{what} {url}")
+        if rerequest:
+            trusted, _ = people(f"repos/{repo}/pulls/{number}/reviews?per_page=100", me,
+                                ".user.login")
+            reviewers = list(dict.fromkeys(trusted))
+            if reviewers:
+                r = subprocess.run(["gh", "api", "-X", "POST",
+                                    f"repos/{repo}/pulls/{number}/requested_reviewers",
+                                    *[a for x in reviewers for a in ("-f", f"reviewers[]={x}")],
+                                    "--jq", ".html_url"],
+                                   capture_output=True, text=True, timeout=60)
+                if r.returncode != 0:
+                    raise RuntimeError("re-request failed: " + (r.stderr.strip().splitlines()
+                                                                or [""])[-1])
+                done.append(f"re-requested review from {', '.join(reviewers)}")
+        if ready and pr["draft"]:
+            r = subprocess.run(["gh", "pr", "ready", number, "-R", repo], capture_output=True,
+                               text=True, timeout=60)
+            if r.returncode != 0:
+                raise RuntimeError("gh pr ready failed: " + (r.stderr.strip().splitlines()
+                                                             or [""])[-1])
+            done.append("marked ready")
+        return "published: " + ("; ".join(done + skipped) or "nothing new"), False
+    except Refused as e:
+        return f"not published: {e}", True
+    except (RuntimeError, IndexError, ValueError, subprocess.SubprocessError) as e:
+        return (f"published: {'; '.join(done)}; then failed: {e}" if done
+                else f"not published: {e}"), True
+    finally:
+        if done:
+            failed = track(slug, "done", "published: " + "; ".join(done))
+            if failed:
+                print(f"pr-shepherd: {slug}: track-entry done failed: {failed}")
+        if os.path.lexists(path):
+            os.replace(path, os.path.join(drafts, "publish.last.json"))
 
 
 def hooks_missing(config):
@@ -720,23 +977,30 @@ def run_entry(entry, trigger, ticked=None, merged=False, pr=None, me=None):
         failed_ops = replay(slug, queue)
         if ticked:  # inside the lock, so a second --decisions cannot run them again
             mark_tried(slug, ticked)
+        try:
+            out = json.loads(r.stdout) if r else {}
+        except ValueError:
+            out = {}
+        ok = r is not None and r.returncode == 0 and not out.get("is_error")
+        published, alarm = "", False
+        if ok and not merged:
+            published, alarm = publish(entry, worktree, config, drafts, me)
+        elif os.path.lexists(os.path.join(drafts, "publish.json")):
+            published, alarm = "not published: the run failed", True
     if r is None:
         add_cost(float(BUDGET))  # it may have spent all of it
         notify(f"pr-shepherd: {slug}", "run timed out", urgent=True)
         return "failed", f"timed out after {TIMEOUT // 60} minutes"
-    try:
-        out = json.loads(r.stdout)
-    except ValueError:
-        out = {}
     lines = (out.get("result") or "").strip().splitlines()
     summary = lines[-1] if lines else (r.stderr.strip().splitlines() or ["no output"])[-1]
     if failed_ops:
         summary += f" ({len(failed_ops)} tracker ops failed: {'; '.join(failed_ops)})"
-    ok = r.returncode == 0 and not out.get("is_error")
+    if published:
+        summary += f"; {published}"
     left = [e for e in open_entries(ORG_FILES) if e["slug"] == slug and e["open_items"]]
     if not ok:
         notify(f"pr-shepherd: {slug}", f"run failed: {summary}", urgent=True)
-    elif left:
+    elif left or alarm:
         notify(f"pr-shepherd: {slug} needs you", summary, urgent=True)
     else:
         notify(f"pr-shepherd: {slug}", summary)

@@ -14,15 +14,16 @@ changed since the merge base with the base branch (deleted files left out):
 - `uv run pytest -x -q <test files>`, if test files changed: .py files in a
   tests/ folder or named test_*.py. pytest exit 5 (no tests collected, for
   example only a conftest.py changed) counts as a pass.
-The base branch is the PR base (`gh pr view --json baseRefName`) on the
-upstream remote, else on origin; with no PR, upstream/main, else origin/main.
-Nothing is fetched.
+The base is the commit in PR_GATE_BASE when it is set (pr-shepherd fetches
+the PR base and sets it). Else the PR base branch (`gh pr view --json
+baseRefName`) on the upstream remote, else on origin; with no PR,
+upstream/main, else origin/main. Nothing is fetched.
 
 On success it writes the marker <git common dir>/pr-gate/<HEAD sha>, with the
-date and the commands run, and prints `gate passed <sha>`. In a pr-shepherd
-run claude-publish-guard blocks a git push unless the marker for the pushed
-commit exists. The marker is not written when the checks changed the worktree
-or HEAD. On failure it prints the failing command and its last 40 lines, and
+date and the commands run, and prints `gate passed <sha>`. pr-shepherd runs
+pr-gate in a sandbox before it pushes the commits of a run, and pushes only
+after that line. The marker is not written when the checks changed the
+worktree or HEAD. On failure it prints the failing command and its last 40 lines, and
 exits 1.
 """
 
@@ -50,6 +51,11 @@ def pr_base():
 
 def base_ref():
     """(ref, '') for the base branch, or (None, why)."""
+    given = os.environ.get("PR_GATE_BASE")
+    if given:
+        if git("rev-parse", "--verify", "-q", f"{given}^{{commit}}"):
+            return given, ""
+        return None, f"PR_GATE_BASE {given} is not a commit here"
     name = pr_base()
     tried = [f"{remote}/{name or 'main'}" for remote in ("upstream", "origin")]
     for ref in tried:

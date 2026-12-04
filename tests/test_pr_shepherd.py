@@ -11,6 +11,7 @@ real git worktree in a throwaway clone found through WT_GC_GLOBS.
 import fcntl
 import json
 import os
+import shlex
 import subprocess
 from datetime import date
 from pathlib import Path
@@ -23,7 +24,27 @@ REPO = "example-org/widget-kit"
 FAKE_GH = r"""#!/usr/bin/env python3
 import json, os, subprocess, sys
 args = sys.argv[1:]
-api = json.load(open(os.path.join(os.environ["FAKE_GH_DIR"], "api.json")))
+d = os.environ["FAKE_GH_DIR"]
+api = json.load(open(os.path.join(d, "api.json")))
+if args[:2] == ["pr", "ready"] or "-X" in args:
+    # A write: gh pr ready, or gh api -X METHOD PATH [-F k=@file | -f k=v]... --jq .html_url
+    if os.environ.get("FAKE_GH_WRITE_FAIL"):
+        sys.exit(1)
+    record = {"args": args}
+    if "-X" in args:
+        record.update(method=args[args.index("-X") + 1], path=args[args.index("-X") + 2])
+        fields = []
+        for flag, value in zip(args, args[1:]):
+            if flag in ("-F", "-f"):
+                key, _, val = value.partition("=")
+                fields.append([key, sys.stdin.read() if flag == "-F" and val == "@-"
+                               else open(val[1:]).read() if flag == "-F" and val.startswith("@")
+                               else val])
+        record["fields"] = fields
+    with open(os.path.join(d, "writes.jsonl"), "a") as f:
+        f.write(json.dumps(record) + "\n")
+    print(f"https://github.com/{record.get('path', 'ready')}#new")
+    sys.exit(0)
 path = args[1]
 if args[0] != "api" or path not in api:
     sys.stderr.write(f"HTTP 404: {path}\n")
@@ -155,6 +176,8 @@ class Env:
         for name, text in (("gh", FAKE_GH), ("claude", FAKE_CLAUDE),
                            ("emacsclient", FAKE_EMACSCLIENT),
                            ("systemd-run", FAKE_SYSTEMD_RUN),
+                           ("uv", '#!/bin/sh\necho "$*" >> "$FAKE_GH_DIR/uv.log"\n'
+                                  'eval "${FAKE_UV_RUN:-true}"\n'),
                            ("systemctl", f'#!/bin/sh\necho "$*" >> {tmp_path}/systemctl.log\n'),
                            ("notify-send", f'#!/bin/sh\necho "$*" >> {tmp_path}/notify.log\n')):
             (bin_dir / name).write_text(text)
@@ -199,6 +222,32 @@ class Env:
     def drafts(self, slug="reject-duplicate-dates"):
         return self.state.parent / "drafts" / slug
 
+    def writes(self):
+        """What the fake gh was asked to write: gh api -X ... and gh pr ready."""
+        path = self.dir / "writes.jsonl"
+        return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+    def github(self, owner="me"):
+        """The bare repository behind https://github.com/<owner>/widget-kit,
+        made on first use with main at the first commit."""
+        bare = self.dir / "github" / owner / "widget-kit.git"
+        if not bare.exists():
+            git("init", "-q", "--bare", str(bare))
+            git("-C", str(self.clone), "push", "-q", str(bare), "main:refs/heads/main")
+        return bare
+
+    def fake_run(self, manifest, files=None, commit=True, extra=""):
+        """Make the fake claude commit, write `files` and publish.json to the
+        drafts, then run `extra` (shell)."""
+        steps = ["git -c user.name=t -c user.email=t@t commit -q --allow-empty -m 'fix: review'"
+                 ] if commit else []
+        for name, text in (files or {}).items():
+            steps.append(f"printf %s {shlex.quote(text)} > \"$PR_SHEPHERD_DRAFTS/{name}\"")
+        if manifest is not None:
+            steps.append(f"printf %s {shlex.quote(json.dumps(manifest))} "
+                         "> \"$PR_SHEPHERD_DRAFTS/publish.json\"")
+        self.env["FAKE_CLAUDE_SCRIPT"] = " && ".join(steps + ([extra] if extra else []))
+
     def add_entry(self, number, slug, keyword="ONGOING", worktree=True):
         """Another entry, for PR `number`, with branch feat/<slug> checked out."""
         self.org.write_text(self.org.read_text() + ENTRY.format(
@@ -209,15 +258,24 @@ class Env:
         self.set_pr(number, sha=f"sha{number}")
 
     def set_pr(self, number=7, state="open", merged=False, draft=True, sha="abc", checks=(),
-               statuses=(), reviews=(), comments=(), author="me", head_owner="me"):
+               statuses=(), reviews=(), comments=(), author="me", head_owner="me",
+               review_comments=(), body=""):
         """reviews: (login, state[, association[, type]]); comments: login or
-        (login[, association[, type]])."""
+        (login[, association[, type]]); review_comments: (id, login, body)."""
         p = f"repos/{REPO}"
         self.api.update({
             "user": {"login": "me"},
             f"{p}/pulls/{number}": {"state": state, "merged": merged, "draft": draft,
-                             "user": {"login": author},
-                             "head": {"sha": sha, "repo": {"owner": {"login": head_owner}}}},
+                             "user": {"login": author}, "body": body,
+                             "base": {"ref": "main"},
+                             "head": {"sha": sha, "ref": "feat/dup-dates" if number == 7
+                                      else f"feat/pr-{number}",
+                                      "repo": {"owner": {"login": head_owner},
+                                               "full_name": f"{head_owner}/widget-kit"}}},
+            f"{p}/pulls/{number}/comments?per_page=100": [
+                dict(person(login), id=i, body=text, path="x.py", line=1,
+                     html_url=f"https://github.com/{p}/pull/{number}#discussion_r{i}")
+                for i, login, text in review_comments],
             f"{p}/commits/{sha}/check-runs?per_page=100": {"check_runs": [
                 {"name": n, "status": s, "conclusion": c} for n, s, c in checks]},
             f"{p}/commits/{sha}/status": {"statuses": [
@@ -225,7 +283,9 @@ class Env:
             f"{p}/pulls/{number}/reviews?per_page=100": [
                 dict(person(u, *rest), state=s) for u, s, *rest in reviews],
             f"{p}/issues/{number}/comments?per_page=100": [
-                dict(person(*(c if isinstance(c, tuple) else (c,))), id=i)
+                dict(person(*(c if isinstance(c, tuple) else (c,))), id=i,
+                     body=f"comment {i}",
+                     html_url=f"https://github.com/{p}/pull/{number}#issuecomment-{i}")
                 for i, c in enumerate(comments)],
         })
 
@@ -366,8 +426,8 @@ def test_act_review_starts_a_run_in_the_worktree(env):
     prompt = args[-1]
     assert "1 new review (CHANGES_REQUESTED)" in prompt
     assert f"{env.home}/.claude/commands/resume-entry.md" in prompt
-    assert "do not push or post anything for this PR until it is decided" in prompt
-    assert "one per review point or decision" in prompt
+    assert "pr-shepherd publishes nothing for this PR" in prompt
+    assert "one commit per review point or decision" in prompt
     assert "one simple command per Bash call" in prompt
     assert "never in the repository" in prompt
     assert "check every factual claim with a command" in prompt
@@ -796,15 +856,15 @@ def test_org_files_under_home_are_denied_by_their_home_path(env):
     assert "Write(~/Documents/org/projects.org)" in denied
 
 
-def test_prompts_gate_every_push(env):
+def test_prompts_say_the_poller_publishes(env):
     env.run("--run-one", "reject-duplicate-dates")
     tick(env, "- [X] decide: rename x (recommended: keep)")
     env.run("--decisions")
     for call in env.calls():
         prompt = call["args"][-1]
-        assert "Before any push, run `pr-gate` in the worktree" in prompt
-        assert "If it fails, fix the cause, commit, and run it again" in prompt
-        assert "Never push without it" in prompt
+        assert "You never push or post" in prompt
+        assert f"list what should go out in {env.drafts()}/publish.json" in prompt
+        assert "runs pr-gate (pre-commit and the tests of the changed files)" in prompt
         assert "no GitHub access" in prompt
     assert len(env.calls()) == 2
 
@@ -1162,3 +1222,138 @@ def test_timed_out_run_stops_its_unit(env):
     log = (env.dir / "systemctl.log").read_text()
     assert "--user stop pr-shepherd-run-reject-duplicate-dates" in log
     assert "--property=RuntimeMaxSec=1" in env.sandboxes()[0]
+
+
+# The publisher: after a run, pr-shepherd pushes and posts what publish.json lists
+
+
+def ready_to_publish(env, **pr):
+    """The PR head on the fake GitHub is the worktree's HEAD, with a review
+    thread (comment 99) and a review by the maintainer."""
+    env.github()
+    env.github(REPO.split("/")[0])  # the base repository, with main
+    head = publish_pr_head(env)
+    env.set_pr(sha=head, review_comments=[(99, "maintainer", "Please rename x.")],
+               reviews=[("maintainer", "CHANGES_REQUESTED")], **pr)
+    return head
+
+
+MANIFEST = {"push": True, "replies": [{"comment_id": 99, "file": "reply.md"}],
+            "comments": [{"file": "comment.md"}], "body": None, "rerequest": True,
+            "ready": True}
+TEXTS = {"reply.md": "Done in the last commit.", "comment.md": "Thanks, all points addressed."}
+
+
+def test_publisher_pushes_and_posts_what_the_run_lists(env):
+    ready_to_publish(env)
+    env.fake_run(MANIFEST, TEXTS)
+    out = env.run("--run-one", "reject-duplicate-dates")
+    head = git("-C", str(env.worktree), "rev-parse", "HEAD")
+    assert git("--git-dir", str(env.github()), "rev-parse", "refs/heads/feat/dup-dates") == head
+    writes = env.writes()
+    assert [(w.get("method"), w.get("path")) for w in writes] == [
+        ("POST", f"repos/{REPO}/pulls/7/comments/99/replies"),
+        ("POST", f"repos/{REPO}/issues/7/comments"),
+        ("POST", f"repos/{REPO}/pulls/7/requested_reviewers"),
+        (None, None)]
+    assert writes[0]["fields"] == [["body", "Done in the last commit."]]
+    assert writes[2]["fields"] == [["reviewers[]", "maintainer"]]
+    assert writes[3]["args"][:3] == ["pr", "ready", "7"]
+    # The gate ran in a sandbox of its own, with the base the publisher fetched.
+    gate = [a for a in env.sandboxes() if "--unit=pr-shepherd-gate-reject-duplicate-dates" in a]
+    assert len(gate) == 1 and gate[0][-1].endswith("/pr-gate")
+    assert any(a.startswith("--setenv=PR_GATE_BASE=") for a in gate[0])
+    assert len(json.loads((env.state.parent / "posted.json").read_text())) == 2
+    assert not (env.drafts() / "publish.json").exists()
+    assert "published" in env.org.read_text() and "pushed" in out
+
+
+@pytest.mark.parametrize("manifest, files", [
+    (dict(MANIFEST, comments=[{"file": "../../../outside.md"}]), TEXTS),
+    (dict(MANIFEST, replies=[{"comment_id": 12345, "file": "reply.md"}]), TEXTS),
+    (dict(MANIFEST, labels=["x"]), TEXTS),
+    (dict(MANIFEST, comments=[{"file": "empty.md"}]), dict(TEXTS, **{"empty.md": ""})),
+])
+def test_publisher_refuses_a_bad_manifest(env, manifest, files):
+    ready_to_publish(env)
+    (env.dir / "outside.md").write_text("secret")
+    env.fake_run(manifest, files)
+    env.run("--run-one", "reject-duplicate-dates")
+    assert env.writes() == []
+    assert git("--git-dir", str(env.github()), "branch", "--list", "feat/dup-dates") == ""
+    assert any("not published" in x for x in notifications(env))
+
+
+def test_publisher_refuses_a_symlink_to_a_secret(env):
+    ready_to_publish(env)
+    secret = env.home / ".config" / "gh" / "hosts.yml"
+    secret.parent.mkdir(parents=True)
+    secret.write_text("oauth_token: gho_secret\n")
+    env.fake_run(dict(MANIFEST, push=False, replies=[]), TEXTS,
+                 extra=f'ln -sf {secret} "$PR_SHEPHERD_DRAFTS/comment.md"')
+    env.run("--run-one", "reject-duplicate-dates")
+    assert env.writes() == []
+    assert any("not published" in x and "comment.md" in x for x in notifications(env))
+
+
+def test_publisher_skips_text_already_posted(env):
+    ready_to_publish(env, comments=["maintainer"])
+    env.fake_run(dict(MANIFEST, push=False, rerequest=False, ready=False,
+                      comments=[{"file": "comment.md"}, {"file": "again.md"}]),
+                 dict(TEXTS, **{"again.md": "comment 0"}))
+    env.run("--run-one", "reject-duplicate-dates")
+    assert [w["path"] for w in env.writes()] == [f"repos/{REPO}/pulls/7/comments/99/replies",
+                                                f"repos/{REPO}/issues/7/comments"]
+    # The same texts again, from a later run: all in the ledger now.
+    env.fake_run(dict(MANIFEST, push=False, rerequest=False, ready=False), TEXTS,
+                 commit=False)
+    env.run("--run-one", "reject-duplicate-dates")
+    assert len(env.writes()) == 2
+
+
+def test_nothing_is_published_while_a_decide_line_is_open(env):
+    ready_to_publish(env)
+    env.fake_run(MANIFEST, TEXTS, extra=(
+        "track-entry reject-duplicate-dates decide 'rename it?' --recommended 'yes'"))
+    env.run("--run-one", "reject-duplicate-dates")
+    assert env.writes() == []
+    assert git("--git-dir", str(env.github()), "branch", "--list", "feat/dup-dates") == ""
+    assert "- [ ] decide: rename it? (recommended: yes)" in env.org.read_text()
+    assert any("nothing published" in x for x in notifications(env))
+
+
+def test_failed_gate_publishes_nothing(env):
+    ready_to_publish(env)
+    env.env["FAKE_UV_RUN"] = "echo 'E   assert 1 == 2'; exit 1"
+    env.fake_run(MANIFEST, TEXTS, commit=False, extra=(
+        "mkdir -p tests && echo 'def test_x(): assert 1 == 2' > tests/test_x.py && "
+        "git add tests/test_x.py && "
+        "git -c user.name=t -c user.email=t@t commit -q -m 'test: x'"))
+    env.run("--run-one", "reject-duplicate-dates")
+    assert env.writes() == []
+    assert git("--git-dir", str(env.github()), "branch", "--list", "feat/dup-dates") == ""
+    assert "assert 1 == 2" in (env.drafts() / "gate.log").read_text()
+    assert any(x.startswith("-u critical") and "pr-gate failed" in x for x in notifications(env))
+
+
+def test_publisher_never_pushes_to_a_branch_outside_my_repositories(env):
+    ready_to_publish(env, head_owner="example-org")
+    env.fake_run(MANIFEST, TEXTS)
+    env.run("--run-one", "reject-duplicate-dates")
+    assert env.writes() == []
+    assert git("--git-dir", str(env.github("example-org")), "branch", "--list",
+               "feat/dup-dates") == ""
+    assert any(x.startswith("-u critical") and "example-org" in x for x in notifications(env))
+
+
+def test_a_symlinked_queue_or_gate_log_is_not_followed(env):
+    ready_to_publish(env)
+    secret = env.dir / "secret.txt"
+    secret.write_text("oauth_token: gho_secret\n")
+    env.fake_run(MANIFEST, TEXTS, extra=(
+        f'ln -s {secret} "$PR_SHEPHERD_DRAFTS/track-entry.jsonl" && '
+        f'ln -s {secret} "$PR_SHEPHERD_DRAFTS/gate.log"'))
+    out = env.run("--run-one", "reject-duplicate-dates")
+    assert "gho_secret" not in out + "".join(notifications(env))
+    assert secret.read_text() == "oauth_token: gho_secret\n"
+    assert not (env.drafts() / "gate.log").is_symlink()
