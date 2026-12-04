@@ -823,7 +823,9 @@ def test_merge_with_open_boxes_keeps_the_entry_open(env):
     org = env.org.read_text()
     assert "** ONGOING [[https://github.com/example-org/widget-kit/pull/7]" in org
     assert ":STATUS: PR #7 merged [2026-12-01], work left" in org
-    assert "NEXT: wait for review." in org and "Merged by maintainer" in org
+    assert "NEXT: wait for review." in org
+    assert (f"- [{date.today().isoformat()}] Merged by maintainer as f00dfee; wt-gc keeps "
+            "the worktree and branch while this entry is open.") in org
 
 
 def test_merged_entry_seen_before_act_catches_up_once(env):
@@ -1434,6 +1436,22 @@ def test_nothing_is_published_while_a_decide_line_is_open(env):
     assert git("--git-dir", str(env.github()), "branch", "--list", "feat/dup-dates") == ""
     assert "- [ ] decide: rename it? (recommended: yes)" in env.org.read_text()
     assert any("nothing published" in x for x in notifications(env))
+
+
+def test_nothing_is_published_when_a_queued_op_fails(env):
+    # Emacs answers the poller before the run, then not the writer: the
+    # decide: line the run queued is refused, so it cannot hold the publish.
+    (env.dir / "bin" / "emacsclient").write_text(
+        "#!/bin/sh\ncase \"$*\" in *'\"modified\"'*) exit 1 ;; esac\necho '\"no\"'\n")
+    ready_to_publish(env)
+    env.fake_run(MANIFEST, TEXTS, extra=(
+        "track-entry reject-duplicate-dates decide 'rename it?' --recommended 'yes'"))
+    env.run("--run-one", "reject-duplicate-dates")
+    assert env.writes() == []
+    assert git("--git-dir", str(env.github()), "branch", "--list", "feat/dup-dates") == ""
+    assert "decide: rename it?" not in env.org.read_text()
+    assert any("not published: a tracker op of the run failed" in x
+               for x in notifications(env))
 
 
 def test_failed_gate_publishes_nothing(env):

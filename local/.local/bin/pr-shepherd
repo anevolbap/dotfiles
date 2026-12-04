@@ -36,7 +36,9 @@ Merges and closes:
   entry's body: `next --clear`, :STATUS: merged [<merge date>] and keyword
   MERGED; with an open box: :STATUS: PR #<N> merged [<date>], work left.
   Then a Done: line: "Merged by <login> as <sha7>; wt-gc removes the
-  worktree and branch after <merge date + WT_GC_MERGED_DAYS (default 7)>".
+  worktree and branch after <merge date + WT_GC_MERGED_DAYS (default 7)>",
+  or with work left "...; wt-gc keeps the worktree and branch while this
+  entry is open".
   It touches no git state. An update that is skipped (unsaved org file) or
   fails is tried again on the next poll, with one notification per reason.
   A merged PR whose update has not run yet (seen before "state" was in ACT,
@@ -133,6 +135,9 @@ publishes it, or nothing:
 - nothing unless the PR is open and mine, the keys are only these, each file
   is a regular file in <drafts>/<slug>/ (no symlink, 1 to 60000 bytes of
   UTF-8) and each comment_id starts a review thread of the PR;
+- nothing when an op the run queued for its entry failed, since a refused
+  decide: or approve: line could not hold the publish (critical
+  notification);
 - nothing when the run made .git/pr-gate.sh, .git/pr-gate-protected,
   .git/modules or the config.worktree of its git dir (missing before the
   run, so not bound read-only): they are removed, with a critical
@@ -1159,6 +1164,8 @@ def run_entry(entry, trigger, ticked=None, pr=None, me=None):
         if created:
             published, alarm = (f"not published: the run made {', '.join(created)}, which pr-gate "
                                 "or git would use; removed"), True
+        elif failed_ops and os.path.lexists(os.path.join(drafts, "publish.json")):
+            published, alarm = "not published: a tracker op of the run failed", True
         elif ok:
             published, alarm, _ = publish(entry, worktree, config, drafts, me)
         elif os.path.lexists(os.path.join(drafts, "publish.json")):
@@ -1213,8 +1220,11 @@ def merge_update(entry):
         ops = [["status", f"PR #{entry['number']} merged [{day}], work left"]]
     else:
         ops = [["next", "--clear"], ["status", f"merged [{day}]"], ["keyword", "MERGED"]]
+    gc_note = ("wt-gc keeps the worktree and branch while this entry is open."
+               if entry["boxes"] else
+               f"wt-gc removes the worktree and branch after {gc.isoformat()}.")
     ops.append(["done", f"Merged by {by or 'someone'} as {sha[:7] or 'an unknown commit'}; "
-                f"wt-gc removes the worktree and branch after {gc.isoformat()}."])
+                + gc_note])
     for op in ops:  # the Done: line last: a retry after a failure does not repeat it
         failed = track(entry["slug"], *op)
         if failed:
