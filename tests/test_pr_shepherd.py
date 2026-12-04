@@ -1408,3 +1408,28 @@ def test_a_symlinked_queue_or_gate_log_is_not_followed(env):
     assert "gho_secret" not in out + "".join(notifications(env))
     assert secret.read_text() == "oauth_token: gho_secret\n"
     assert not (env.drafts() / "gate.log").is_symlink()
+
+
+def test_an_approve_line_for_a_file_outside_the_drafts_is_not_posted(env):
+    import hashlib
+    secret = env.dir / "netrc"
+    secret.write_text("machine github.com password hunter2")
+    manifest = env.dir / "x.json"
+    manifest.write_text(json.dumps({"comments": [{"file": "netrc"}]}))
+    digest = hashlib.sha256(manifest.read_bytes())
+    digest.update(b"\0netrc\0" + hashlib.sha256(secret.read_bytes()).digest())
+    tick(env, f"- [X] approve: x (sha256:{digest.hexdigest()[:12]} draft {manifest})")
+    env.run("--decisions")
+    assert env.writes() == []
+    assert "not in the drafts" in env.org.read_text()
+    assert any(x.startswith("-u critical") for x in notifications(env))
+
+
+def test_an_open_decide_line_holds_an_approval(env):
+    env.track("reject-duplicate-dates", "decide", "rename x", "--recommended", "keep")
+    approve(env, "comment.md", "Thanks for the review.")
+    assert "an open decide: line holds" in env.run("--decisions")
+    assert env.writes() == []
+    env.org.write_text(env.org.read_text().replace("- [ ] decide:", "- [X] decided:"))
+    env.run("--decisions")
+    assert len(env.writes()) == 1

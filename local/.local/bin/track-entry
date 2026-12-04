@@ -61,7 +61,8 @@ line says what changed. Exit 1 when it refuses, 2 on a usage error.
 In a pr-shepherd run (PR_SHEPHERD_RUN set) an op is refused when the slug is
 not PR_SHEPHERD_SLUG, and so are prop, decided, posted, and tick of a decide:
 or approve: line: only Pablo answers those, and the poller records it. This
-holds when the poller applies the queue of a run, too.
+holds when the poller applies the queue of a run, too. A run adds decide: and
+approve: lines only with decide and approve, never with pending.
 
 In a pr-shepherd run with TRACK_ENTRY_QUEUE set, the org
 files are read-only: an op is checked on the entry as it would be after the
@@ -299,6 +300,9 @@ def op_next(lines, e, args, ctx):
 
 def op_pending(lines, e, args, ctx):
     item = "- [ ] " + " ".join(args)
+    if RUN and ctx["op"] == "pending" and item[6:].lstrip().startswith(("decide:", "approve:")):
+        raise Refused("a run adds decide: and approve: lines with decide and approve, "
+                      "not with pending")
     head = next((i for i in body(e) if lines[i].strip() == "Pending:"), None)
     if head is not None:
         append_item(lines, head, e["own_end"], item)

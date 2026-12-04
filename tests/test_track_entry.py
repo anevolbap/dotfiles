@@ -614,3 +614,11 @@ def test_a_run_cannot_answer_for_pablo(env, args, why):
     assert why in env.run(*args, expect=1, **run)
     assert "queued" in env.run("reject-dates", "tick", "re-run CI", **dict(
         run, TRACK_ENTRY_QUEUE=str(queue)))
+
+
+@pytest.mark.parametrize("text", ["decide: x (recommended: y)", "approve: x (sha256:0 draft /x)"])
+def test_a_run_cannot_add_decide_or_approve_lines_by_hand(env, text):
+    queue = env.dir / "drafts" / "track-entry.jsonl"
+    run = dict(PR_SHEPHERD_RUN="1", PR_SHEPHERD_SLUG="reject-dates", TRACK_ENTRY_QUEUE=str(queue))
+    assert "pending" in env.run("reject-dates", "pending", text, expect=1, **run)
+    assert not queue.exists()

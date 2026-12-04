@@ -140,9 +140,11 @@ its lines are handled once it resumes. Each poll does the same with the
 slots it has left, so a decision skipped because the org file was unsaved
 or the lock was held is handled without another save. A skip notifies once
 per reason for the same ticked lines.
-- Ticked approve: lines need no run. Under the slug's lock the poller
-  hashes the draft again (drafthash.py). When the hash matches, it publishes
-  the draft as above, without the decide: hold: a .md file as one PR
+- Ticked approve: lines need no run. They wait while the entry has an open
+  decide: line. Under the slug's lock the poller checks that the draft is a
+  file in <drafts>/<slug>/ (no symlink on the way) and hashes it again
+  (drafthash.py). When the hash matches, it publishes the draft as above,
+  even with other approve: lines open: a .md file as one PR
   comment, a .json file in the publish.json format as a whole (an approved
   push needs "head", and HEAD must be that commit). The line becomes
   `- [X] posted [date]: <what>, <what went out>`. When the hash differs, the
@@ -1079,12 +1081,16 @@ def approve_lines(entry, lines):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return "skipped", "another run holds the lock"
+        fresh = [e for e in open_entries(ORG_FILES) if e["slug"] == slug]
+        if any(x.startswith("- [ ] decide:") for e in fresh for x in e["open_items"]):
+            return "skipped", "an open decide: line holds this approval"
         try:
             me = gh("user", ".login")[0]
         except (RuntimeError, IndexError, subprocess.SubprocessError) as e:
             return "skipped", f"cannot reach GitHub: {e}"
         config = f"{HOME}/.claude-work" if entry["org"].endswith("work.org") else f"{HOME}/.claude"
         drafts = os.path.join(DRAFTS, slug)
+        base = os.path.realpath(drafts)
         worktree = find_worktree(entry["branch"]) if entry["branch"] else None
         notes, alarm = [], False
         for line in lines:
@@ -1096,7 +1102,14 @@ def approve_lines(entry, lines):
                 alarm = True
                 continue
             what, digest, path = m.groups()
-            key, now = f"{digest} draft {path}", draft_hash(path)
+            key = f"{digest} draft {path}"
+            if not path.startswith(base + "/") or os.path.realpath(path) != path:
+                why = f"{path} is not in the drafts, {base}/, not posted"
+                track(slug, "decided", key, f"approve: {what}: {why}")
+                notes.append(f"{what}: {why}")
+                alarm = True
+                continue
+            now = draft_hash(path)
             if now != digest:
                 why = "the draft changed after the approve: line, not posted"
                 track(slug, "decided", key, f"approve: {what}: {why}")
