@@ -79,6 +79,7 @@ def env(tmp_path):
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "FAKE_GH_DIR": str(gh_dir),
         "FAKE_GH_LOGIN": ME,
+        "PR_SHEPHERD_ORG_FILES": str(tmp_path / "org" / "projects.org"),
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_SSH_COMMAND": "false",  # a remote without an insteadOf rewrite fails fast
         "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
@@ -103,6 +104,7 @@ def env(tmp_path):
 
     class Env:
         path = repo
+        org = tmp_path / "org" / "projects.org"
         git = staticmethod(run_git)
 
         def branch(self, name, push=True):
@@ -326,11 +328,25 @@ def test_wt_gc_org_ignores_summary(env, tmp_path):
     files = {k: tmp_path / f"{k}.org" for k in ("TASKS_ORG", "WORK_ORG")}
     for f in files.values():
         f.write_text("* Tasks to be reviewed\n* Inbox\n")
+    bin_dir = tmp_path / "emacs-bin"
+    bin_dir.mkdir()
+    (bin_dir / "emacsclient").write_text("#!/bin/sh\necho '\"none\"'\n")
+    (bin_dir / "emacsclient").chmod(0o755)
+    run_env = {**{k: v for k, v in os.environ.items() if k != "TRACK_ENTRY_STATE"},
+               **{k: str(v) for k, v in files.items()},
+               "HOME": str(tmp_path / "org-home"), "PATH": f"{bin_dir}:{os.environ['PATH']}"}
     subprocess.run([str(org)], input=out, text=True, check=True, capture_output=True,
-                   env={**os.environ, **{k: str(v) for k, v in files.items()}})
+                   env=run_env)
     text = files["TASKS_ORG"].read_text()
     assert text.count("- [ ] ") == 1
     assert "no PR" in text and "kept:" not in text and "would remove" not in text
+    assert (tmp_path / "org-home/.local/state/track-entry/TASKS_ORG.org.lock").exists()
+    # Emacs that does not answer: nothing is written.
+    files["TASKS_ORG"].write_text("* Tasks to be reviewed\n* Inbox\n")
+    (bin_dir / "emacsclient").write_text("#!/bin/sh\nexit 1\n")
+    r = subprocess.run([str(org)], input=out, text=True, capture_output=True, env=run_env)
+    assert "Emacs did not answer" in r.stderr + r.stdout
+    assert files["TASKS_ORG"].read_text() == "* Tasks to be reviewed\n* Inbox\n"
 
 
 def test_groups_actions_before_checks_and_open_prs_last(env, tmp_path):
@@ -436,3 +452,29 @@ def test_recently_closed_worktree_is_kept(env, tmp_path):
     env.prs((18, "CLOSED", "feat/c2", sha, ME))
     assert "recent   " in env.wt_gc("--apply")
     assert wt.is_dir()
+
+
+@pytest.mark.parametrize("todo, keyword, kept", [
+    ("#+TODO: BACKLOG TODO WAITING | DONE MERGED\n", "WAITING", True),
+    ("#+TODO: BACKLOG TODO WAITING | DONE MERGED\n", "MERGED", False),
+    ("", "TODO", True),
+    ("", "DONE", False),
+])
+def test_branch_of_an_open_org_entry_is_kept(env, tmp_path, todo, keyword, kept):
+    sha = env.branch("feat/t", push=False)
+    wt = tmp_path / "wt-t"
+    env.git("worktree", "add", "-q", str(wt), "feat/t")
+    sha_b = env.branch("feat/tb", push=False)
+    env.org.parent.mkdir()
+    env.org.write_text(f"{todo}* Projects\n"
+                       f"** {keyword} Worktree work\n:PROPERTIES:\n:BRANCH: feat/t\n:END:\n"
+                       f"** {keyword} Branch work\n:PROPERTIES:\n:BRANCH: feat/tb\n:END:\n"
+                       "** TODO Other work\n:PROPERTIES:\n:BRANCH: feat/other\n:END:\n")
+    env.prs((19, "MERGED", "feat/t", sha, ME), (20, "MERGED", "feat/tb", sha_b, ME))
+    out = env.wt_gc("--apply")
+    assert wt.is_dir() == kept
+    assert (env.git("branch", "--list", "feat/tb") != "") == kept
+    if kept:
+        assert f"tracked  {wt} [feat/t] PR #19 merged: open org entry, kept" in out
+        assert "tracked  branch feat/tb PR #20 merged: open org entry, kept" in out
+        assert "leave   2: 2 tracked" in out

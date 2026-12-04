@@ -1,0 +1,14 @@
+[Unit]
+Description=Turn the ticked lines of the issue-queue entry into TODO entries
+
+[Service]
+Type=oneshot
+# Started by pr-shepherd-decisions.service on every save of an org file. It
+# needs no GitHub call and exits at once when no line is ticked. The same
+# settings as issue-queue.service: issue-queue.env sets ISSUE_QUEUE_ORG, and
+# PR_SHEPHERD_ORG_FILES lists the files checked for unique slugs.
+EnvironmentFile=-%h/.config/wt-gc.env
+EnvironmentFile=-%h/.config/pr-shepherd.env
+EnvironmentFile=-%h/.config/issue-queue.env
+ExecStart=%h/.local/bin/issue-queue --take
+# Output goes to the journal: journalctl --user -u issue-queue-take

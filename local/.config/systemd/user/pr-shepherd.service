@@ -17,6 +17,8 @@ EnvironmentFile=-%h/.config/pr-shepherd.env
 Environment=GIT_CONFIG_COUNT=1
 Environment=GIT_CONFIG_KEY_0=url.https://github.com/.insteadOf
 Environment=GIT_CONFIG_VALUE_0=git@github.com:
+# pr-shepherd.timer starts it every 20 minutes, pr-shepherd-tick.timer 5
+# minutes after the last save of an org file.
 ExecStart=%h/.local/bin/pr-shepherd
 # Up to 3 headless runs of 45 minutes each, plus the poll.
 TimeoutStartSec=3h

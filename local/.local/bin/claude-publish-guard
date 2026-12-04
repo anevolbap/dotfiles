@@ -20,9 +20,17 @@ author and reviewers are looked up with `gh api`; if that fails, or <N> is an
 issue and not my PR, it asks. Whether the text is ready to post is decided
 before the command, by the rules in ~/.claude/oss-contributions.md.
 
+The target of a gh write comes from -R/--repo, a positional URL or
+OWNER/REPO argument, or else the clone: never from the text of --body,
+--comment, --notes, --title and similar flags. A foreign owner always wins.
 Without -R, gh picks its target from the clone, and in a fork clone
 `gh pr create` targets the parent. So a clone with any remote outside OWNERS
 counts as someone else's repository for gh writes.
+
+A file that gh sends (gh api -F/--field k=@file and --input, gh -F,
+--body-file and --notes-file) must be under the pr-shepherd drafts folder
+(~/.local/state/pr-shepherd/drafts, or next to PR_SHEPHERD_STATE); any other
+file asks, even in my repositories, so a secret is never posted by mistake.
 
 The target repository is read where the command runs, which may differ from
 the session's cwd: `git -C <path>`, `git --git-dir <path>` and `cd <path> &&`
@@ -50,17 +58,24 @@ Deny by default. These ask, even in my own repositories:
   filter-branch, filter-repo; git push with --delete, -d, --mirror, --prune,
   --force*, -f, --receive-pack, --exec, or a +refspec or :refspec.
 
-When PR_SHEPHERD_RUN is set (an unattended pr-shepherd run), every ask
-becomes a block: nobody is there to answer. A git push in a run also needs
-pr-gate to have passed on the commit it sends, so the marker
-<git common dir>/pr-gate/<sha> must exist; else it blocks with "run pr-gate
-first". `git push`, `git push <remote>`, `git push <remote> HEAD` and
-`git push <remote> <branch>` send HEAD or that local branch's tip, also as
-<src>:<dst> and with -u, -q, -v, -n, --atomic, --porcelain or -o. Any other
-push is blocked: a SHA, HEAD~1 or a tag, several refspecs, --all, --tags or
-another option. So is a push after another command in the same call (cd
-aside), since the hook runs before that command moves HEAD. Interactive
-sessions have no gate.
+When PR_SHEPHERD_RUN is set (an unattended pr-shepherd run, which never
+pushes or posts: the poller publishes after it), the rules above do not
+apply. A run gets one simple command per call, and anything else is blocked:
+- no ;, &&, |, &, subshells, $ or backtick expansion, brace expansion,
+  heredocs, or VAR=value prefixes; quotes are fine;
+- only these commands: git status, diff, log, show, add, commit, restore,
+  rm, mv, stash, rev-parse, merge-base, fetch, `branch --show-current`, and
+  `switch <PR_SHEPHERD_BRANCH>`, with no global option but --no-pager and
+  -C into the worktree; uv run pytest, uv run pre-commit, uv sync; rg, ls,
+  cat, head, tail, wc, date, jq, diff; rm, mv, mkdir; track-entry. So gh,
+  git push, git -c, difftool and the rest are blocked;
+- --output, --git-dir, --work-tree, --pre, and in git -x and --exec, wherever
+  they appear;
+- a path of rm, mv or mkdir, and the target of > or >>, outside the worktree
+  (PR_SHEPHERD_WORKTREE, else the top of the cwd's repository) and the
+  drafts (PR_SHEPHERD_DRAFTS); /dev/null is fine.
+The sandbox of the run (pr-shepherd) is the second line: it has no GitHub
+credentials at all.
 """
 
 from __future__ import annotations
@@ -121,10 +136,6 @@ CONFIG_READS = {"--get", "--get-all", "--get-regexp", "--list", "-l"}
 RISKY_PUSH = ("delete", "mirror", "prune", "force", "force-with-lease", "force-if-includes",
               "receive-pack", "exec")
 
-# git push options a gated push may use: none adds refs to the push.
-GATE_SWITCHES = {"-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose", "-n", "--dry-run",
-                 "--porcelain", "--atomic", "--progress", "--no-progress"}
-
 # Commands that never run their arguments, and interpreters that run stdin.
 DATA = {"echo", "printf", "cat", "grep", "rg", "jq", "track-entry"}
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3", "perl", "ruby", "node"}
@@ -132,6 +143,31 @@ SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3", "perl
 WORD_RE = re.compile(r"(?<![\w.-])(?:git|gh)(?![\w./-])")
 BARE_RE = re.compile(r"[$`(){}!<>]*(?:\S*/)?(?:git|gh)[`(){};]*")
 SUBST_RE = re.compile(r"(?:\$\(|`|[<>]\()\s*([^\s()`;|&]*)")
+
+# Flags of gh write commands that take a text value, never a target.
+GH_TEXT_FLAGS = {"-b", "--body", "-t", "--title", "-c", "--comment", "-n", "--notes",
+                 "-r", "--reason", "-l", "--label", "-a", "--assignee", "-m", "--milestone",
+                 "-p", "--project", "-B", "--base", "-H", "--head", "-T", "--template",
+                 "--subject", "--add-label", "--remove-label", "--add-assignee",
+                 "--remove-assignee", "--add-reviewer", "--remove-reviewer", "--add-project",
+                 "--remove-project", "-F", "--body-file", "--notes-file"}
+GH_FILE_FLAGS = {"-F", "--body-file", "--notes-file"}
+DRAFTS = os.path.join(os.path.dirname(os.path.expanduser(os.environ.get(
+    "PR_SHEPHERD_STATE", "~/.local/state/pr-shepherd/seen.json"))), "drafts")
+OWNER_REPO_RE = re.compile(r"[\w.-]+/[\w.-]+")
+
+# Unattended runs: the commands they may use.
+RUN_GIT = {"status", "diff", "log", "show", "add", "commit", "restore", "rm", "mv", "stash",
+           "rev-parse", "merge-base", "fetch", "switch", "branch"}
+RUN_READERS = {"rg", "ls", "cat", "head", "tail", "wc", "date", "jq", "diff", "track-entry"}
+RUN_WRITERS = {
+    "rm": {"-r", "-R", "-f", "-rf", "-fr", "-Rf", "-fR", "-d", "-v", "--recursive", "--force",
+           "--dir", "--verbose"},
+    "mv": {"-f", "-n", "-v", "-T", "--force", "--no-clobber", "--verbose",
+           "--no-target-directory"},
+    "mkdir": {"-p", "-v", "--parents", "--verbose"},
+}
+RUN_UV = (["run", "pytest"], ["run", "pre-commit"], ["sync"])
 
 
 def owner_of(url):
@@ -208,55 +244,8 @@ def risky_push(args):
     return None
 
 
-def pushed_commit(cwd, args):
-    """The commit `git push <args>` sends: HEAD or the tip of one local
-    branch. None when it may send anything else."""
-    positionals, skip = [], False
-    for a in args:
-        if skip:
-            skip = False
-        elif re.match(r"^\d*(?:>>?|<)", a):  # a redirect
-            skip = re.fullmatch(r"\d*(?:>>?|<)", a) is not None
-        elif a in ("-o", "--push-option"):
-            skip = True
-        elif a.startswith(("--push-option=", "--repo=")):
-            continue
-        elif a.startswith("-"):
-            if a not in GATE_SWITCHES and not re.fullmatch(r"-[uqvn]+", a):
-                return None
-        else:
-            positionals.append(a)
-    refs = positionals[1:] or ["HEAD"]
-    if len(refs) > 1:
-        return None
-    src = refs[0].split(":", 1)[0]
-    if src == "HEAD":
-        return git_out(cwd, "rev-parse", "--verify", "-q", "HEAD^{commit}") or None
-    # An exact local branch only: rev-parse would also take feat~1 or feat^.
-    found = git_out(cwd, "show-ref", "--verify", "refs/heads/" + src.removeprefix("refs/heads/"))
-    return found.split()[0] if found else None
-
-
-def gate_missing(cwd, args, alone):
-    """Why an unattended run may not push now, or ''. pr-gate must have
-    passed on the commit: it writes <git common dir>/pr-gate/<sha>."""
-    if not alone:
-        return ("Blocked in an unattended pr-shepherd run: run git push as a command of its "
-                "own (a cd before it is fine), after pr-gate passed on the commit.")
-    sha = pushed_commit(cwd, args)
-    if sha is None:
-        return ("Blocked in an unattended pr-shepherd run: this push may send another commit "
-                "than HEAD or a local branch tip. Push HEAD or the branch, after pr-gate.")
-    common = git_out(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if not common or not os.path.isfile(os.path.join(common, "pr-gate", sha)):
-        return (f"Blocked in an unattended pr-shepherd run: pr-gate has not passed on "
-                f"{sha[:12]}. run pr-gate first, fix what fails, then push.")
-    return ""
-
-
-def check_push(cwd, args, alone=True):
-    """args: the tokens after `push`; alone: no other command runs before it
-    in the call. Returns ('block'|'ask', reason) or None."""
+def check_push(cwd, args):
+    """args: the tokens after `push`. Returns ('block'|'ask', reason) or None."""
     if "$" in cwd:
         return "block", (f"Blocked: cannot tell which repository this push runs in ({cwd}). "
                          "Use a literal path with git -C or cd, not a shell variable.")
@@ -286,8 +275,7 @@ def check_push(cwd, args, alone=True):
     risky = risky_push(args)
     if risky:
         return "ask", f"git push {risky} deletes, overwrites or runs a command. Approve?"
-    reason = gate_missing(cwd, args, alone) if os.environ.get("PR_SHEPHERD_RUN") else ""
-    return ("block", reason) if reason else None
+    return None
 
 
 def runs_commands(sub, args):
@@ -306,10 +294,9 @@ def runs_commands(sub, args):
     return ""
 
 
-def check_git(cwd, args, alone=True):
-    """args: the tokens after `git`; alone: no other command runs before it.
-    Returns ('block'|'ask', reason) or None; a blocked push wins over an ask
-    for -c."""
+def check_git(cwd, args):
+    """args: the tokens after `git`. Returns ('block'|'ask', reason) or None;
+    a blocked push wins over an ask for -c."""
     run_cwd, i, config = cwd, 0, None
     while i < len(args) and args[i].startswith("-"):
         opt, value = args[i], ""
@@ -329,7 +316,7 @@ def check_git(cwd, args, alone=True):
     if i == len(args):
         return config
     if args[i] == "push":
-        result = check_push(run_cwd, args[i + 1:], alone)
+        result = check_push(run_cwd, args[i + 1:])
         return result if result and result[0] == "block" else config or result
     if config:
         return config
@@ -362,14 +349,46 @@ def split_repo(args):
 
 
 def gh_target_owners(cwd, args):
-    """Owners named by -R/--repo or by github.com URLs; None if none named."""
+    """Owners named by -R/--repo or by a positional github.com URL or
+    OWNER/REPO; None if none named. The values of text flags (--body,
+    --comment, ...) are never read: a URL in a comment is not the target."""
     repos, rest = split_repo(args)
     owners = {r.split("/")[0] for r in repos}
+    skip = False
     for a in rest:
-        m = GITHUB_RE.search(a)
-        if m:
-            owners.add(m.group(1))
+        if skip:
+            skip = False
+        elif a.startswith("-"):
+            skip = a in GH_TEXT_FLAGS
+        elif a.startswith(("https://", "http://", "github.com/")):
+            m = GITHUB_RE.match(a.split("://", 1)[-1])
+            owners.add(m.group(1) if m else a)
+        elif OWNER_REPO_RE.fullmatch(a):
+            owners.add(a.split("/")[0])
     return owners or None
+
+
+def outside_drafts(cwd, path):
+    """True when `path` is not a file under DRAFTS."""
+    real = os.path.realpath(os.path.join(cwd, os.path.expanduser(path)))
+    return not real.startswith(os.path.realpath(DRAFTS) + os.sep)
+
+
+def sent_files(args):
+    """The files a gh command (not gh api) sends: -F, --body-file, --notes-file."""
+    out, i = [], 0
+    while i < len(args):
+        a = args[i]
+        name, sep, value = a.partition("=")
+        if a in GH_FILE_FLAGS and i + 1 < len(args):
+            out.append(args[i + 1])
+            i += 1
+        elif sep and name in GH_FILE_FLAGS - {"-F"}:
+            out.append(value)
+        elif a.startswith("-F") and len(a) > 2:
+            out.append(a[2:].removeprefix("="))
+        i += 1
+    return out
 
 
 def check_gh(cwd, args):
@@ -380,6 +399,9 @@ def check_gh(cwd, args):
         return check_gh_api(cwd, args[1:])
     if args[0] in GH_READ_ALL:
         return None
+    for path in sent_files(args[1:]):
+        if outside_drafts(cwd, path):
+            return f"gh {args[0]} sends {path}, which is not a draft under {DRAFTS}. Approve?"
     sub = next((a for a in split_repo(args[1:])[1] if not a.startswith("-")), None)
     if sub in GH_READS.get(args[0], ()):
         return None
@@ -436,6 +458,12 @@ def check_gh_api(cwd, args):
         return "gh api with flags or arguments it cannot read counts as a write. Approve?"
     (flags, [path]), method = parsed, (methods[-1] if methods else None)
     fields = [(f, v) for f, v in flags if f in ("--raw-field", "--field", "--input")]
+    for flag, value in fields:
+        sent = (value if flag == "--input"
+                else value.partition("=")[2][1:] if flag == "--field"
+                and value.partition("=")[2].startswith("@") else None)
+        if sent is not None and (sent == "-" or outside_drafts(cwd, sent)):
+            return f"gh api sends {sent}, which is not a draft under {DRAFTS}. Approve?"
     if path.strip("/") == "graphql":
         unread = any(f == "--input" or f == "--field" and v.partition("=")[2].startswith("@")
                      for f, v in fields)
@@ -539,6 +567,152 @@ def wrapped(seg, command):
     return None
 
 
+def run_words(command):
+    """(words, redirects) of one simple command, quotes removed and a leading
+    ~ expanded, with redirects as (operator, target); or why it is not one."""
+    words, redirects = [], []
+    word, started, tilde, op = "", False, False, None
+    i, n = 0, len(command)
+
+    def end():
+        nonlocal word, started, tilde, op
+        if started:
+            text = os.path.expanduser(word) if tilde else word
+            if op:
+                redirects.append((op, text))
+                op = None
+            else:
+                words.append(text)
+        word, started, tilde = "", False, False
+
+    while i < n:
+        c = command[i]
+        if c == "'":
+            j = command.find("'", i + 1)
+            if j < 0:
+                return "an unterminated quote"
+            word, started, i = word + command[i + 1:j], True, j + 1
+        elif c == '"':
+            j, text = i + 1, ""
+            while j < n and command[j] != '"':
+                if command[j] in "$`":
+                    return "$ or backtick expansion"
+                if command[j] == "\\" and j + 1 < n:
+                    j += 1
+                text, j = text + command[j], j + 1
+            if j >= n:
+                return "an unterminated quote"
+            word, started, i = word + text, True, j + 1
+        elif c == "\\":
+            word, started, i = word + command[i + 1:i + 2], True, i + 2
+        elif c in "$`":
+            return "$ or backtick expansion"
+        elif c in ";|\n()" or c == "&" and command[i + 1:i + 2] != ">":
+            return f"`{c.strip() or 'a new line'}`: run one command per call"
+        elif c == "{" and re.match(r"\{[^}]*(?:,|\.\.)", command[i:]):
+            return "brace expansion"
+        elif c == "#" and not started:
+            break
+        elif c in "<>&":
+            fd = word if started and word.isdigit() else ""
+            if started and not fd:
+                end()
+            word, started = "", False
+            m = re.match(r"&>>?|>>|>\||>&|<<<|<<|<&|<>|>|<", command[i:])
+            if m.group() in ("<<", "<<<"):
+                return "a heredoc"
+            if op:
+                return "a redirect without a target"
+            op, i = m.group(), i + len(m.group())
+        elif c.isspace():
+            end()
+            i += 1
+        else:
+            if not started and c == "~":
+                tilde = True
+            word, started, i = word + c, True, i + 1
+    end()
+    if op:
+        return "a redirect without a target"
+    return words, redirects
+
+
+def check_run(command, cwd):
+    """Why an unattended pr-shepherd run may not run `command`, or None."""
+    parsed = run_words(command)
+    if isinstance(parsed, str):
+        return f"Blocked in an unattended pr-shepherd run: {parsed}."
+    words, redirects = parsed
+    worktree = (os.environ.get("PR_SHEPHERD_WORKTREE")
+                or git_out(cwd, "rev-parse", "--show-toplevel") or cwd)
+    roots = [os.path.realpath(p) for p in (worktree, os.environ.get("PR_SHEPHERD_DRAFTS"))
+             if p]
+
+    def inside(path, where=roots):
+        real = os.path.realpath(os.path.join(cwd, path))
+        return any(real == r or real.startswith(r + os.sep) for r in where)
+
+    def block(why):
+        return f"Blocked in an unattended pr-shepherd run, which never publishes: {why}."
+    for op, target in redirects:
+        if op in (">&", "<&") and re.fullmatch(r"\d+|-", target) or op == "<":
+            continue
+        if target != "/dev/null" and not inside(target):
+            return block(f"{op} {target} writes outside the worktree and the drafts")
+    if not words:
+        return None
+    name, args = words[0], words[1:]
+    if re.match(r"^[A-Za-z_]\w*=", name):
+        return block("no VAR=value before a command")
+    for a in args:
+        if a == "--output" or a.startswith(("--output=", "--git-dir", "--work-tree")) or (
+                a == "--pre" or a.startswith(("--pre=", "--pre-glob"))):
+            return block(f"{a} is never allowed")
+    if name == "gh":
+        return block("a run has no GitHub access; pr-shepherd posts what publish.json lists")
+    if name == "uv":
+        return None if any(args[:len(p)] == p for p in RUN_UV) else block(
+            "uv only as uv run pytest, uv run pre-commit or uv sync")
+    if name in RUN_READERS:
+        return None
+    if name in RUN_WRITERS:
+        paths, options = [], True
+        for a in args:
+            if options and a == "--":
+                options = False
+            elif options and a.startswith("-"):
+                if a not in RUN_WRITERS[name]:
+                    return block(f"{name} {a}")
+            else:
+                paths.append(a)
+        outside = [p for p in paths if not inside(p)]
+        return block(f"{name} {outside[0]} is outside the worktree and the drafts") if outside \
+            else None
+    if name != "git":
+        return block(f"{name} is not on the list of a run")
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        if args[i] == "-C" and i + 1 < len(args) and inside(args[i + 1], roots[:1]):
+            i += 2
+        elif args[i] == "--no-pager":
+            i += 1
+        else:
+            return block(f"git {args[i]}")
+    if i == len(args):
+        return None
+    sub, rest = args[i], args[i + 1:]
+    if any(a == "-x" or a.startswith(("--exec", "--upload-pack")) for a in rest):
+        return block(f"git {sub} with a command to run")
+    if sub not in RUN_GIT:
+        return block(f"git {sub}")
+    if sub == "branch" and rest != ["--show-current"]:
+        return block("git branch other than --show-current")
+    branch = os.environ.get("PR_SHEPHERD_BRANCH")
+    if sub == "switch" and [a for a in rest if a not in ("-q", "--quiet")] != [branch]:
+        return block(f"git switch to anything but the branch of the entry ({branch})")
+    return None
+
+
 def decide(command, cwd):
     """Returns ('block'|'ask', reason) or None. A block wins over an ask."""
     try:
@@ -551,7 +725,6 @@ def decide(command, cwd):
         return None
 
     found = []
-    before = False  # a command other than cd ran earlier in the call
     for seg in segments(tokens):
         while seg and re.match(r"^\w+=", seg[0]):  # VAR=value prefixes
             if seg[0].startswith("GIT_CONFIG"):
@@ -566,12 +739,11 @@ def decide(command, cwd):
         if name == "cd" and len(seg) > 1:
             cwd = os.path.join(cwd, os.path.expanduser(seg[1]))
         elif name == "git":
-            found.append(check_git(cwd, seg[1:], alone=not before))
+            found.append(check_git(cwd, seg[1:]))
         elif name == "gh":
             reason = check_gh(cwd, seg[1:])
             if reason:
                 found.append(("ask", reason))
-        before = before or name != "cd"
     found = [f for f in found if f]
     return next((f for f in found if f[0] == "block"), found[0] if found else None)
 
@@ -584,12 +756,17 @@ def main():
     if data.get("tool_name") != "Bash":
         return 0
     command = (data.get("tool_input") or {}).get("command", "")
-    result = decide(command, data.get("cwd") or os.getcwd())
+    cwd = data.get("cwd") or os.getcwd()
+    if os.environ.get("PR_SHEPHERD_RUN"):
+        reason = check_run(command, cwd)
+        if reason:
+            print(reason, file=sys.stderr)
+            return 2
+        return 0
+    result = decide(command, cwd)
     if result is None:
         return 0
     kind, reason = result
-    if kind == "ask" and os.environ.get("PR_SHEPHERD_RUN"):
-        kind, reason = "block", f"Blocked in an unattended pr-shepherd run: {reason}"
     if kind == "block":
         print(reason, file=sys.stderr)
         return 2

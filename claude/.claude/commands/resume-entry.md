@@ -9,5 +9,5 @@ argument-hint: <slug, issue number, PR number or title words>
    Re-fetch live PR/issue state (`gh pr view <n> --json state,mergedAt,reviewDecision,headRefOid`). If it contradicts the entry, trust gh and say so.
 4. Report in at most five lines: where it stands, what changed since last time (including Pablo's manual steps), what you will do next. If the next step is Pablo's decision (approve, choose, publish), stop and ask.
 5. Otherwise continue with NEXT:. Delegate implementation and experiment runs to the `build` subagent with the exact files, the command that proves the result, and a budget for any sampling. Check its result before you report.
-6. Routine steps on my own PRs (listed in `~/.claude/oss-contributions.md`) run without asking. Never mention anyone, open a PR, or push or post anything else: prepare it locally and add `- [ ] approve: <action>` to Pending.
+6. Routine steps on my own PRs (listed in `~/.claude/oss-contributions.md`) run without asking. Never mention anyone, open a PR, or push or post anything else: write the text to a file in `~/.local/state/pr-shepherd/drafts/<slug>/` and run `track-entry <slug> approve <file> '<action>'`.
 7. Before ending, update the entry with the track skill: tick finished steps, add dated Done: lines with evidence, rewrite NEXT:.

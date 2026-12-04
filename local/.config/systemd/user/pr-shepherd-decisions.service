@@ -1,23 +1,13 @@
 [Unit]
-Description=Apply ticked decide: lines with a headless run per entry
+Description=After a save of projects.org or work.org, take ticked issues and poll tracked PRs 5 minutes later
 
 [Service]
 Type=oneshot
-# WT_GC_GLOBS (the clones to search for a worktree) comes from the wt-gc
-# setting; PR_SHEPHERD_DAILY_USD and the rest from pr-shepherd.env, as for
-# pr-shepherd.service. issue-queue.env sets ISSUE_QUEUE_ORG for --take.
-EnvironmentFile=-%h/.config/wt-gc.env
-EnvironmentFile=-%h/.config/pr-shepherd.env
-EnvironmentFile=-%h/.config/issue-queue.env
-# git reaches GitHub over HTTPS through the gh credential helper: under
-# systemd there is no ssh agent, so git@github.com: URLs would fail.
-Environment=GIT_CONFIG_COUNT=1
-Environment=GIT_CONFIG_KEY_0=url.https://github.com/.insteadOf
-Environment=GIT_CONFIG_VALUE_0=git@github.com:
-ExecStart=%h/.local/bin/pr-shepherd --decisions
-# Type=oneshot runs this after the decisions. It turns the ticked lines of the
-# issue-queue entry into TODO entries, and exits at once when none is ticked.
-ExecStart=%h/.local/bin/issue-queue --take
-# One 45-minute run per entry with ticked lines.
-TimeoutStartSec=3h
-# Output goes to the journal: journalctl --user -u pr-shepherd-decisions
+# issue-queue-take.service turns the ticked lines of the issue-queue entry into
+# TODO entries at once. Ticked decide: and approve: lines wait: restarting the
+# tick timer on every save runs pr-shepherd.service 5 minutes after the last
+# save, and pr-shepherd acts on ticks only when the org file is
+# PR_SHEPHERD_TICK_DELAY seconds old (default 300). Untick within that time to
+# undo. This unit only starts the other two; they log to their own journals.
+ExecStart=/usr/bin/systemctl --user start --no-block issue-queue-take.service
+ExecStart=/usr/bin/systemctl --user restart --no-block pr-shepherd-tick.timer

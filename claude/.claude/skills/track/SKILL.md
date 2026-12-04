@@ -33,9 +33,9 @@ Every projects.org and work.org entry for a PR or issue has a `:SLUG:`, the name
 Only a critical decision goes to Pablo (definition in `~/.claude/oss-contributions.md`). It goes in the entry's `Pending:` as one line, and `NEXT:` points at it:
 
 - `- [ ] decide: <question> (recommended: <option>)`: Pablo ticks it to accept the recommended option, or adds `(chose: <option>)` before ticking.
-- `- [ ] approve: <what> (draft in <path>)`: a draft that could not be posted on its own. Ticking it means post it.
-- Saving the file with a ticked `decide:` or `approve:` line starts `pr-shepherd --decisions`, which handles it with a headless run.
-- A handled line becomes `- [X] decided [YYYY-MM-DD]: <question>, <what was done>` or `- [X] posted [YYYY-MM-DD]: <what>, <link>`.
+- `- [ ] approve: <what> (sha256:<12 hex> draft <path>)`: a draft that waits for Pablo's OK. Add it with `track-entry <slug> approve <file> '<what>'`, which keeps the hash of the file. The file must be in `~/.local/state/pr-shepherd/drafts/<slug>/`. A `.md` file is posted as one PR comment; a `.json` file in the publish.json format (see `pr-shepherd`) is published as a whole.
+- Saving the file with a ticked `decide:` or `approve:` line starts `pr-shepherd --decisions`. A ticked `approve:` line is posted by pr-shepherd itself, without a run, and only while the draft still has the hash in the line; a changed draft gets a new `approve:` line instead. A ticked `decide:` line starts a headless run with the choice as its trigger.
+- A handled line becomes `- [X] decided [YYYY-MM-DD]: <question>: <option>` or `- [X] posted [YYYY-MM-DD]: <what>, <what went out>`. Only Pablo and pr-shepherd write these: track-entry refuses them, and ticks of these lines, in a headless run.
 
 While any `decide:` or `approve:` line is open, nothing for that PR is pushed or posted: the push, the replies and the review re-request go out together.
 
@@ -118,7 +118,7 @@ Get the timestamp with `date '+%Y-%m-%d %a %H:%M'`. Tags cannot contain hyphens.
 
 ## track-entry
 
-`track-entry <slug> <op>` (in `~/.local/bin`) changes the state of the entry with that `:SLUG:`: `keyword`, `status`, `prop`, `next` (or `next --clear`), `pending`, `tick`, `decide`, `decided`, `posted` and `done`; `show` prints the entry. Run it with no arguments for the list. It refuses a closed keyword while a box is open or a `NEXT:` line is left, keeps `NEXT:` above the first sub-heading, writes nothing while Emacs has unsaved changes in the file, and reverts the Emacs buffer after a write.
+`track-entry <slug> <op>` (in `~/.local/bin`) changes the state of the entry with that `:SLUG:`: `keyword`, `status`, `prop`, `next` (or `next --clear`), `pending`, `tick`, `decide`, `approve`, `decided`, `posted` and `done`; `show` prints the entry. Run it with no arguments for the list. It refuses a closed keyword while a box is open or a `NEXT:` line is left, keeps `NEXT:` above the first sub-heading, writes nothing while Emacs has unsaved changes in the file, and reverts the Emacs buffer after a write.
 
 - pr-shepherd runs must use it: their Edit and Write tools are denied on the org files.
 - Interactive sessions should also prefer it for state changes: keyword, `:STATUS:`, `NEXT:`, Pending boxes, decide lines and Done: bullets. Free-form edits remain fine for the summary and the Context prose, and for entries without a `:SLUG:`.

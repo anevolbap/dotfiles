@@ -6,27 +6,50 @@
 It refuses a worktree with uncommitted or untracked changes: the checks must
 see exactly the commit that will be pushed.
 
+First, before any check runs, it exits 3 when the branch changes (adds,
+edits or deletes, since the merge base with the base branch) a protected
+file: anything under .github/, a .pre-commit-config.yaml, pyproject.toml,
+setup.cfg, tox.ini or noxfile.py in any folder, the root conftest.py, and
+the glob patterns (fnmatch, one per line, # for comments) in
+$(git rev-parse --git-common-dir)/pr-gate-protected. These decide what the
+checks run, so a change to them needs my OK: PR_GATE_ALLOW_PROTECTED set to
+the HEAD sha lets them through for that commit only.
+
 The checks are the per-clone script $(git rev-parse --git-common-dir)/pr-gate.sh
 when it exists, run with bash in the worktree. Else the defaults, on the files
 changed since the merge base with the base branch (deleted files left out):
 - `uv run pre-commit run --files <files>`, if .pre-commit-config.yaml exists
   and a file changed;
-- `uv run pytest -x -q <test files>`, if test files changed: .py files in a
-  tests/ folder or named test_*.py. pytest exit 5 (no tests collected, for
-  example only a conftest.py changed) counts as a pass.
-The base branch is the PR base (`gh pr view --json baseRefName`) on the
-upstream remote, else on origin; with no PR, upstream/main, else origin/main.
-Nothing is fetched.
+- `uv run pytest -x -q <test files>`: the changed test files (.py files in
+  a tests/ folder or named test_*.py), the tracked test files that import a
+  changed module, and the lines of the scope file. A changed .py file under
+  src/, or under a top-level folder with an __init__.py, is a module:
+  src/pkg/a/b.py and pkg/a/b.py are pkg.a.b (an __init__.py is its
+  folder). A test imports it with `import pkg.a.b`, `from pkg.a.b import`
+  or `from pkg.a import b`. When no test imports a changed module, the gate
+  fails with "no test covers <files>; name a scope in <scope file>", unless
+  the scope file names tests: the file in PR_GATE_SCOPE (pr-shepherd sets
+  <drafts>/<slug>/test-scope.txt), one test path or node id
+  (path::name) per line, # for comments, each a path in the worktree; an
+  option (a line starting with -) or a path outside fails the gate. pytest
+  exit 5 (no tests collected, for example only a conftest.py changed) counts
+  as a pass.
+The base is the commit in PR_GATE_BASE when it is set (pr-shepherd fetches
+the PR base and sets it). Else the PR base branch (`gh pr view --json
+baseRefName`) on the upstream remote, else on origin; with no PR,
+upstream/main, else origin/main. Nothing is fetched.
 
 On success it writes the marker <git common dir>/pr-gate/<HEAD sha>, with the
-date and the commands run, and prints `gate passed <sha>`. In a pr-shepherd
-run claude-publish-guard blocks a git push unless the marker for the pushed
-commit exists. The marker is not written when the checks changed the worktree
-or HEAD. On failure it prints the failing command and its last 40 lines, and
+date and the commands run, and prints `gate passed <sha>`. pr-shepherd runs
+pr-gate in a sandbox before it pushes the commits of a run, and pushes only
+after that line; exit 3 becomes an approve: line. The marker is not written when the checks changed the
+worktree or HEAD. On failure it prints the failing command and its last 40 lines, and
 exits 1.
 """
 
+import fnmatch
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -50,6 +73,11 @@ def pr_base():
 
 def base_ref():
     """(ref, '') for the base branch, or (None, why)."""
+    given = os.environ.get("PR_GATE_BASE")
+    if given:
+        if git("rev-parse", "--verify", "-q", f"{given}^{{commit}}"):
+            return given, ""
+        return None, f"PR_GATE_BASE {given} is not a commit here"
     name = pr_base()
     tried = [f"{remote}/{name or 'main'}" for remote in ("upstream", "origin")]
     for ref in tried:
@@ -65,18 +93,89 @@ def is_test(path):
                                      or name.startswith("test_"))
 
 
-def default_checks():
+PROTECTED_NAMES = {".pre-commit-config.yaml", "pyproject.toml", "setup.cfg", "tox.ini",
+                   "noxfile.py"}
+
+
+def protected(files, common):
+    """The files that decide what the checks run, or what CI does."""
+    try:
+        with open(os.path.join(common, "pr-gate-protected")) as f:
+            extra = [x.strip() for x in f if x.strip() and not x.lstrip().startswith("#")]
+    except OSError:
+        extra = []
+    return [f for f in files if f.startswith(".github/") or f == "conftest.py"
+            or os.path.basename(f) in PROTECTED_NAMES
+            or any(fnmatch.fnmatch(f, pattern) for pattern in extra)]
+
+
+def module(path):
+    """The dotted name of a .py file under src/ or in a top-level package,
+    or None."""
+    parts = path[:-3].split("/") if path.endswith(".py") else []
+    if parts[:1] == ["src"]:
+        parts = parts[1:]
+    elif not (len(parts) > 1 and os.path.isfile(os.path.join(parts[0], "__init__.py"))):
+        return None
+    if parts and parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts) or None
+
+
+def imports(text, name):
+    parent, _, leaf = name.rpartition(".")
+    dotted = re.escape(name)
+    pattern = rf"^\s*(?:import\s+{dotted}\b|from\s+{dotted}\s+import\b"
+    if parent:
+        pattern += rf"|from\s+{re.escape(parent)}\s+import\s+\(?[^)\n]*\b{re.escape(leaf)}\b"
+    return re.search(pattern + ")", text, re.M) is not None
+
+
+def scope():
+    """The test paths in the PR_GATE_SCOPE file, or a str saying why the file
+    is refused."""
+    path = os.environ.get("PR_GATE_SCOPE")
+    try:
+        with open(path) as f:
+            lines = [x.strip() for x in f if x.strip() and not x.lstrip().startswith("#")]
+    except (OSError, TypeError):
+        return []
+    for line in lines:
+        target = os.path.normpath(line.split("::")[0])
+        if line.startswith("-") or os.path.isabs(target) or target.startswith("..") \
+                or not os.path.exists(target):
+            return f"the scope {path} has {line!r}: only test paths in the worktree"
+    return lines
+
+
+def default_checks(base):
     """The default commands, or a str saying why there are none to run."""
-    base, why = base_ref()
-    if not base:
-        return why
     files = git("diff", "--name-only", "--diff-filter=d", f"{base}...HEAD").splitlines()
     commands = []
     if files and os.path.exists(".pre-commit-config.yaml"):
         commands.append(["uv", "run", "pre-commit", "run", "--files", *files])
-    tests = [f for f in files if is_test(f)]
-    if tests:
-        commands.append(["uv", "run", "pytest", "-x", "-q", *tests])
+    tests = {f for f in files if is_test(f)}
+    modules = {f: module(f) for f in files if not is_test(f) and module(f)}
+    covered = set()
+    for test in filter(is_test, git("ls-files").splitlines()):
+        try:
+            with open(test, errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        hits = {path for path, name in modules.items() if imports(text, name)}
+        if hits:
+            tests.add(test)
+            covered |= hits
+    extra = scope()
+    if isinstance(extra, str):
+        return extra
+    uncovered = sorted(set(modules) - covered)
+    if uncovered and not extra:
+        where = os.environ.get("PR_GATE_SCOPE") or "a file named in PR_GATE_SCOPE"
+        return f"no test covers {' '.join(uncovered)}; name a scope in {where}"
+    if tests or extra:
+        commands.append(["uv", "run", "pytest", "-x", "-q", *sorted(tests), *extra])
     return commands
 
 
@@ -91,8 +190,18 @@ def main():
         return 1
     head = git("rev-parse", "HEAD")
     common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    base, why = base_ref()
+    if not base:
+        print(f"pr-gate: {why}")
+        return 1
+    changed = protected(git("diff", "--name-only", "--no-renames", f"{base}...HEAD").splitlines(),
+                        common)
+    if changed and os.environ.get("PR_GATE_ALLOW_PROTECTED") != head:
+        print(f"pr-gate: protected files changed: {' '.join(changed)}; they need Pablo's OK "
+              f"(PR_GATE_ALLOW_PROTECTED={head})")
+        return 3
     script = os.path.join(common, "pr-gate.sh")
-    commands = [["bash", script]] if os.path.isfile(script) else default_checks()
+    commands = [["bash", script]] if os.path.isfile(script) else default_checks(base)
     if isinstance(commands, str):
         print(f"pr-gate: {commands}")
         return 1

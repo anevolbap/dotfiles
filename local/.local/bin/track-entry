@@ -12,9 +12,11 @@
     tick <substring>              tick the one open box that contains it
     decide <question> --recommended <option>
                                   add a decide: line and point NEXT: at it
-    decided <substring> <text>    rewrite the ticked decide: line that contains
-                                  it as `- [X] decided [date]: <text>`
-    posted <substring> <text>     the same for a ticked approve: line
+    approve <file> <what>         add `- [ ] approve: <what> (sha256:<12 hex>
+                                  draft <path>)` and point NEXT: at it
+    decided <substring> <text>    rewrite the ticked decide: or approve: line
+                                  that contains it as `- [X] decided [date]: <text>`
+    posted <substring> <text>     the same for a ticked approve: line, as posted
     done <text>                   add `- [YYYY-MM-DD] <text>` to the Done: log
 
 The words after the op are joined with spaces (for decided and posted, after
@@ -35,36 +37,62 @@ Rules, from the track skill:
   the body.
 - pending adds to the body's Pending: list, or creates it above NEXT:.
 - tick, decided and posted need exactly one matching line.
+- approve takes a file in the drafts of the entry,
+  <dir of PR_SHEPHERD_STATE>/drafts/<slug>/ (default
+  ~/.local/state/pr-shepherd/drafts/<slug>/), named relative to it or by its
+  full path: a regular file, no symlink on the way. The line keeps the hash
+  of drafthash.py (for a .json manifest it covers the files it lists) and the
+  full path. pr-shepherd posts the draft only while the hash still matches.
 - done appends to the Done: log under the entry's Context sub-heading. With no
   Context, a Done: group in the body (tasks.org layout) gets it. Else tasks.org
   gets a new Done: group above Pending: and NEXT:, and any other file a new
   Context sub-heading with a Done: log, above the other sub-headings.
 
-A write takes a lock (TRACK_ENTRY_STATE, default ~/.local/state/track-entry,
-file <org file name>.lock), reads the file again, refuses when Emacs has
-unsaved changes in it, applies the change and checks the result: the drawer is
-intact with the same :SLUG:, at most one NEXT: in the body and none under
-Context, no closed keyword with an open box or NEXT:, and no line outside the
-entry changed. A failed check writes nothing. The file is replaced at once
-(temp file and rename, same mode). If Emacs visits it and the buffer is
-unmodified, the buffer is reverted, so Emacs does not keep a stale copy. One
-line says what changed. Exit 1 when it refuses, 2 on a usage error.
+A write goes through orgwrite.py, the writer issue-queue and wt-gc-org use
+too: it takes the lock of the file (TRACK_ENTRY_STATE, default
+~/.local/state/track-entry, file <org file name>.lock), reads the file again,
+applies the change and checks the result: the drawer is intact with the same
+:SLUG:, at most one NEXT: in the body and none under Context, no closed
+keyword with an open box or NEXT:, and no line outside the entry changed. It
+refuses when Emacs has unsaved changes in the file, or does not answer. A
+failed check writes nothing. The file is replaced at once (temp file and
+rename, same mode). If Emacs visits it and the buffer is unmodified, the
+buffer is reverted, so Emacs does not keep a stale copy. One line says what
+changed. Exit 1 when it refuses, 2 on a usage error.
+
+In a pr-shepherd run (PR_SHEPHERD_RUN set) an op is refused when the slug is
+not PR_SHEPHERD_SLUG, and so are prop, decided, posted, and tick of a decide:
+or approve: line: only Pablo answers those, and the poller records it. This
+holds when the poller applies the queue of a run, too. A run adds decide: and
+approve: lines only with decide and approve, never with pending.
+
+In a pr-shepherd run with TRACK_ENTRY_QUEUE set, the org
+files are read-only: an op is checked on the entry as it would be after the
+ops queued so far, and appended to the TRACK_ENTRY_QUEUE file (one JSON list
+per line) instead of written. show prints the entry with the queued ops
+applied. pr-shepherd applies the queue with track-entry after the run.
 """
 
-import fcntl
+import json
 import os
 import re
-import subprocess
 import sys
 from datetime import date
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from drafthash import draft_hash  # noqa: E402
+import orgwrite  # noqa: E402
+from orgwrite import Refused  # noqa: E402
 
 HOME = os.path.expanduser("~")
 ORG_FILES = [os.path.expanduser(p) for p in os.environ.get(
     "PR_SHEPHERD_ORG_FILES",
     f"{HOME}/Documents/org/projects.org:{HOME}/Documents/work/org/work.org",
 ).split(":") if p]
-STATE = os.path.expanduser(os.environ.get("TRACK_ENTRY_STATE",
-                                          f"{HOME}/.local/state/track-entry"))
+RUN = bool(os.environ.get("PR_SHEPHERD_RUN"))
+DRAFTS = os.path.join(os.path.dirname(os.environ.get(
+    "PR_SHEPHERD_STATE", f"{HOME}/.local/state/pr-shepherd/seen.json")), "drafts")
+QUEUE = os.environ.get("TRACK_ENTRY_QUEUE", "")
 
 HEAD_RE = re.compile(r"^(\*+) ")
 PLANNING_RE = re.compile(r"^\s*(?:SCHEDULED|DEADLINE|CLOSED):")
@@ -76,10 +104,6 @@ NEXT_RE = re.compile(r"^NEXT:")
 ITEM_RE = re.compile(r"^(?:\s*- |\s+\S)")  # a list item or its continuation
 CONTEXT_RE = re.compile(r"^\*+ Context(?:\s+:[\w@#%:]+:)?\s*$")
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
-
-
-class Refused(Exception):
-    pass
 
 
 class Usage(Exception):
@@ -272,6 +296,9 @@ def op_next(lines, e, args, ctx):
 
 def op_pending(lines, e, args, ctx):
     item = "- [ ] " + " ".join(args)
+    if RUN and ctx["op"] == "pending" and item[6:].lstrip().startswith(("decide:", "approve:")):
+        raise Refused("a run adds decide: and approve: lines with decide and approve, "
+                      "not with pending")
     head = next((i for i in body(e) if lines[i].strip() == "Pending:"), None)
     if head is not None:
         append_item(lines, head, e["own_end"], item)
@@ -297,6 +324,8 @@ def one(lines, e, rx, sub, what):
 def op_tick(lines, e, args, ctx):
     rx = re.compile(r"^(\s*)- \[ \] (.*)$")
     i = one(lines, e, rx, " ".join(args), ("open box", "open boxes"))
+    if RUN and rx.match(lines[i]).group(2).startswith(("decide:", "approve:")):
+        raise Refused("a run does not tick decide: and approve: lines, Pablo does")
     lines[i] = lines[i].replace("- [ ] ", "- [X] ", 1)
     return f"ticked: {lines[i].strip()}"
 
@@ -309,10 +338,26 @@ def op_decide(lines, e, args, ctx):
     return f"decide: {' '.join(args[:k])}, NEXT: points at it"
 
 
+def op_approve(lines, e, args, ctx):
+    base = os.path.realpath(os.path.join(DRAFTS, ctx["slug"]))
+    path = os.path.normpath(os.path.join(base, args[0]))
+    if (not path.startswith(base + "/") or os.path.realpath(path) != path
+            or not os.path.isfile(path)):
+        raise Refused(f"{args[0]} is not a file in the drafts, {base}/")
+    digest = draft_hash(path)
+    if not digest:
+        raise Refused(f"cannot read {path}")
+    what = " ".join(args[1:])
+    op_pending(lines, e, [f"approve: {what} ({digest} draft {path})"], ctx)
+    op_next(lines, locate(lines, e["at"]), ["answer the approve: line above"], ctx)
+    return f"approve: {what} ({digest}), NEXT: points at it"
+
+
 def op_handled(lines, e, args, ctx):
-    kind = "decide" if ctx["op"] == "decided" else "approve"
+    kind = "(?:decide|approve)" if ctx["op"] == "decided" else "approve"
     rx = re.compile(rf"^(\s*)- \[[xX]\] {kind}: (.*)$")
-    i = one(lines, e, rx, args[0], (f"ticked {kind}: line", f"ticked {kind}: lines"))
+    what = "decide: or approve:" if ctx["op"] == "decided" else "approve:"
+    i = one(lines, e, rx, args[0], (f"ticked {what} line", f"ticked {what} lines"))
     indent = rx.match(lines[i]).group(1)
     lines[i] = f"{indent}- [X] {ctx['op']} [{ctx['today']}]: " + " ".join(args[1:])
     return lines[i].strip()
@@ -343,8 +388,8 @@ def op_done(lines, e, args, ctx):
 
 
 OPS = {"keyword": op_keyword, "status": op_status, "prop": op_prop, "next": op_next,
-       "pending": op_pending, "tick": op_tick, "decide": op_decide, "decided": op_handled,
-       "posted": op_handled, "done": op_done}
+       "pending": op_pending, "tick": op_tick, "decide": op_decide, "approve": op_approve,
+       "decided": op_handled, "posted": op_handled, "done": op_done}
 
 
 def check_args(op, args):
@@ -356,7 +401,7 @@ def check_args(op, args):
         ok = len(args) == 1
     elif op == "next":
         ok = bool(" ".join(args).strip()) and ("--clear" not in args or args == ["--clear"])
-    elif op in ("prop", "decided", "posted"):
+    elif op in ("prop", "decided", "posted", "approve"):
         ok = len(args) >= 2 and bool(args[0].strip()) and bool(" ".join(args[1:]).strip())
     elif op == "decide":
         k = args.index("--recommended") if "--recommended" in args else 0
@@ -369,74 +414,49 @@ def check_args(op, args):
         raise Refused("text must be one line")
 
 
-def elisp_string(s):
-    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+def apply(lines, name, slug, op, args):
+    """(new lines, what it did) after the op on the entry with `slug`; raises
+    Refused when the entry is missing or would break."""
+    found = find(lines, slug)
+    if len(found) != 1:
+        raise Refused(f"{len(found)} entries have :SLUG: {slug} in {name} now")
+    e = locate(lines, found[0])
+    kw = keywords(lines)
+    new = list(lines)
+    ctx = {"kw": kw, "name": name, "op": op, "slug": slug, "today": date.today().isoformat()}
+    did = OPS[op](new, e, args, ctx)
+    if new == lines:
+        return new, f"unchanged, {did}"
+    bad = problems(new, e["at"], slug, kw)
+    if new[:e["at"]] != lines[:e["at"]] or (
+            new[locate(new, e["at"])["end"]:] != lines[e["end"]:]):
+        bad.append("a line outside the entry changed")
+    if bad:
+        closed = [b for b in bad if b.startswith("closed keyword")]
+        hint = (f". To add work, reopen it first: track-entry {slug} keyword "
+                f"{'TODO' if 'TODO' in kw[0] else kw[0][0]}") if closed else ""
+        raise Refused(f"not written, the entry would break: {'; '.join(bad)}{hint}")
+    return new, did
 
 
-def emacs(expr):
+def queued(lines, name, slug):
+    """`lines` with the ops queued so far for `slug` applied."""
     try:
-        r = subprocess.run(["emacsclient", "-e", expr], capture_output=True, text=True,
-                           timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    return r.stdout.strip().strip('"') if r.returncode == 0 else ""
-
-
-def buffer_state(path):
-    """'modified', 'clean', or 'none' when Emacs does not visit `path` or
-    does not answer."""
-    state = emacs(f"(let ((b (find-buffer-visiting {elisp_string(path)}))) "
-                  '(cond ((null b) "none") ((buffer-modified-p b) "modified") (t "clean")))')
-    return state if state in ("modified", "clean") else "none"
-
-
-def revert(path):
-    """Revert the buffer of `path`, only if it is still unmodified."""
-    emacs(f"(let ((b (find-buffer-visiting {elisp_string(path)}))) "
-          "(when (and b (not (buffer-modified-p b))) "
-          "(with-current-buffer b (revert-buffer t t t)) t))")
+        ops = [json.loads(x) for x in open(QUEUE) if x.strip()]
+    except OSError:
+        return lines
+    for queued_slug, op, *args in ops:
+        if queued_slug == slug:
+            try:
+                lines = apply(lines, name, slug, op, args)[0]
+            except Refused as e:
+                raise Refused(f"a queued op no longer applies ({op}): {e}")
+    return lines
 
 
 def write(path, slug, op, args):
     name = os.path.basename(path)
-    real = os.path.realpath(path)
-    os.makedirs(STATE, exist_ok=True)
-    with open(os.path.join(STATE, f"{name}.lock"), "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        old = open(real).read()
-        if buffer_state(path) == "modified":
-            raise Refused(f"Emacs has unsaved changes in {name}, save it first")
-        lines = old.split("\n")
-        found = find(lines, slug)
-        if len(found) != 1:
-            raise Refused(f"{len(found)} entries have :SLUG: {slug} in {name} now")
-        e = locate(lines, found[0])
-        kw = keywords(lines)
-        new = list(lines)
-        ctx = {"kw": kw, "name": name, "op": op, "today": date.today().isoformat()}
-        did = OPS[op](new, e, args, ctx)
-        if new == lines:
-            return f"unchanged, {did}"
-        bad = problems(new, e["at"], slug, kw)
-        if new[:e["at"]] != lines[:e["at"]] or (
-                new[locate(new, e["at"])["end"]:] != lines[e["end"]:]):
-            bad.append("a line outside the entry changed")
-        if bad:
-            closed = [b for b in bad if b.startswith("closed keyword")]
-            hint = (f". To add work, reopen it first: track-entry {slug} keyword "
-                    f"{'TODO' if 'TODO' in kw[0] else kw[0][0]}") if closed else ""
-            raise Refused(f"not written, the entry would break: {'; '.join(bad)}{hint}")
-        if open(real).read() != old:
-            raise Refused(f"{name} changed while track-entry ran, run it again")
-        folder = os.path.dirname(real)
-        tmp = os.path.join(folder, f".{os.path.basename(real)}.{os.getpid()}.tmp")  # not *.org
-        with open(tmp, "w") as f:
-            f.write("\n".join(new))
-        os.chmod(tmp, os.stat(real).st_mode & 0o7777)
-        os.replace(tmp, real)
-        if buffer_state(path) == "clean":
-            revert(path)
-    return did
+    return orgwrite.write(path, lambda lines: apply(lines, name, slug, op, args))
 
 
 def main(argv):
@@ -446,6 +466,11 @@ def main(argv):
     slug, op, args = argv[0], argv[1], argv[2:]
     try:
         check_args(op, args)
+        if RUN and slug != os.environ.get("PR_SHEPHERD_SLUG"):
+            raise Refused("a run changes only its own entry, "
+                          f"{os.environ.get('PR_SHEPHERD_SLUG') or '(none)'}")
+        if RUN and op in ("prop", "decided", "posted"):
+            raise Refused(f"a run cannot use {op}: properties and answers are Pablo's")
         hits = []
         for path in ORG_FILES:
             try:
@@ -459,10 +484,20 @@ def main(argv):
             raise Refused(f"{len(hits)} entries have :SLUG: {slug}: "
                           + ", ".join(f"{p}:{at + 1}" for p, at, _ in hits))
         path, at, lines = hits[0]
+        name = os.path.basename(path)
+        if RUN and QUEUE:
+            lines = queued(lines, name, slug)
+            at = find(lines, slug)[0]
         if op == "show":
             print("\n".join(lines[at:end_of(lines, at, locate(lines, at)["end"])]))
             return 0
-        did = write(path, slug, op, args)
+        if RUN and QUEUE:
+            did = "queued, applied when the run ends: " + apply(lines, name, slug, op, args)[1]
+            os.makedirs(os.path.dirname(os.path.abspath(QUEUE)), exist_ok=True)
+            with open(QUEUE, "a") as f:
+                f.write(json.dumps([slug, op, *args]) + "\n")
+        else:
+            did = write(path, slug, op, args)
     except Usage:
         print("\n\n".join(__doc__.split("\n\n")[1:3]), file=sys.stderr)
         return 2
