@@ -14,7 +14,7 @@ Steps:
    - Inline comments: `gh api repos/<o>/<r>/pulls/<N>/comments --paginate --jq '.[] | {id, path, line, user: .user.login, body}'`.
    - Timeline: `gh pr view <N> --repo <o>/<r> --json comments,reviews,commits --jq '{c: [.comments[].author.login], r: [.reviews[] | {a: .author.login, s: .state}], head: .commits[-1].oid[0:8]}'`.
    - Checklist: list every point (review body, each inline comment, each top-level comment) on one line with an action: fix, push back, or ask. Address every point marked fix. Never drop a point without saying so.
-2. Tracker: the entry can be in either tracker file (see the `track` skill). Find its `:SLUG:` with `rg -n -A6 'github.com/<o>/<r>/pull/<N>\]' ~/Documents/org/projects.org ~/Documents/work/org/work.org`, then print only that entry with `track-entry <slug> show`. Read the NEXT line and any decision that says what to stay out of.
+2. Tracker: find the entry whose `:PR:` is this PR in the tracker files the `track` skill names, note its `:SLUG:`, then print only that entry with `track-entry <slug> show`. Read the NEXT line and any decision that says what to stay out of.
 3. Worktree: if `git worktree list` shows the PR branch, enter it with `EnterWorktree` and `path`. If that worktree has uncommitted changes, another session may own it: report `git -C <path> status --short` and `git -C <path> log -1 --format=%cr` and ask. Otherwise create one. Confirm `git branch --show-current` and that `python -c 'import pkg; print(pkg.__file__)'` points at the worktree.
 4. Decide whether to plan:
    - The reviewer gave tested code or a clear design choice, and I already asked for it: implement directly.
