@@ -788,7 +788,7 @@ def test_merge_without_state_in_act_notifies_with_the_cleanup_command(env):
     assert "notified reject-duplicate-dates (merged)" in env.run()
     assert env.calls() == []
     [line] = notifications(env)
-    assert line == "pr-shepherd: reject-duplicate-dates merged, run /pr-cleanup reject-duplicate-dates"
+    assert line == "pr-shepherd: reject-duplicate-dates merged, run /pr-cleanup 7"
 
 
 def test_merge_without_act_still_notifies(env):
@@ -1150,7 +1150,7 @@ def test_paused_entry_keeps_the_change_for_later(env):
     assert "ran reject-duplicate-dates (1 new review (CHANGES_REQUESTED))" in env.run()
     env.org.write_text(env.org.read_text().replace("** ONGOING [[", "** PAUSED [[", 1))
     env.set_pr(reviews=[("maintainer", "CHANGES_REQUESTED")], state="closed", merged=True)
-    assert "run /pr-cleanup reject-duplicate-dates" in env.run()
+    assert "run /pr-cleanup 7" in env.run()
     assert len(env.calls()) == 1
 
 

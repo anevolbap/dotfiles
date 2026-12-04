@@ -12,6 +12,11 @@
 # Always skipped: the main worktree, dirty or locked worktrees, open PRs,
 # branches with no PR, detached HEADs, and branches with local commits
 # that are not in the PR head (all reported for a manual look).
+# Kept too: a worktree or local branch that is the :BRANCH: of an open entry
+# in the org files of PR_SHEPHERD_ORG_FILES (colon-separated; default
+# ~/Documents/org/projects.org and ~/Documents/work/org/work.org). Open means
+# the heading keyword is not a closed one (after | in the file's #+TODO:
+# line; DONE when the file has none). A merged PR may leave work in the entry.
 # Ignored files (.venv, scratch dirs) go with the worktree.
 # Local branches without a worktree are deleted when their PR is merged and
 # every local commit is in the PR head.
@@ -36,7 +41,7 @@
 #   to do   merged, closed (worktrees), branch (local branches), missing
 #   check   dirty, no PR, detached, unsure, error, branch (with extra commits)
 #   leave   locked, recent (closed less than WT_GC_MERGED_DAYS days ago),
-#           then one "open" line with the open PRs
+#           tracked (open org entry), then one "open" line with the open PRs
 # Each line starts with its tag; wt-gc-org reads the tags. An "error" line
 # means a GitHub lookup failed, so that item was left alone; wt-gc-org does
 # not report it. A summary ends every run. Its lines start with "--" or
@@ -161,6 +166,32 @@ kept_until() {
   date -u -d "@$until" +%F
 }
 
+# org_branches: print the :BRANCH: of each open entry in the org files, one
+# per line. Unreadable files are skipped.
+org_branches() {
+  local f files
+  IFS=: read -ra files <<<"${PR_SHEPHERD_ORG_FILES:-$HOME/Documents/org/projects.org:$HOME/Documents/work/org/work.org}"
+  for f in "${files[@]}"; do
+    [ -r "$f" ] || continue
+    awk '
+      NR == FNR {
+        if ($0 ~ /^#\+(SEQ_|TYP_)?TODO:/) {
+          sub(/^#\+[A-Z_]*TODO:/, ""); n = split($0, w, " "); at = n
+          for (i = 1; i <= n; i++) { sub(/\(.*\)$/, "", w[i]); if (w[i] == "|") at = i }
+          for (i = at; i <= n; i++) if (w[i] != "|") closed[w[i]] = 1
+          declared = 1
+        }
+        next
+      }
+      FNR == 1 && !declared { closed["DONE"] = 1 }
+      /^\*+ / { open = !($2 in closed); next }
+      open && /^[ \t]*:BRANCH:[ \t]/ { print $2 }' "$f" "$f"
+  done
+}
+
+# tracked BRANCH: true when BRANCH is the :BRANCH: of an open org entry.
+tracked() { grep -qxF -- "$1" <<<"$org_branches"; }
+
 # protected BRANCH: true for shared branches that must never be deleted.
 protected() {
   [[ $1 =~ ^(main|master)$ ]] || grep -qxF -- "$1" <<<"$upstream_heads"
@@ -180,6 +211,9 @@ worktrees() {
     read -r num state head owner closed <<<"$info" || true
     if [[ ${state:-} =~ ^(MERGED|CLOSED)$ ]] && until=$(kept_until "$closed"); then
       note leave recent "$p [$branch] PR #$num ${state,,}: kept until $until"; continue
+    fi
+    if [[ ${state:-} =~ ^(MERGED|CLOSED)$ ]] && tracked "$branch"; then
+      note leave tracked "$p [$branch] PR #$num ${state,,}: open org entry, kept"; continue
     fi
     # Same name is not enough: every local commit must be in the PR head.
     if [[ ${state:-} =~ ^(MERGED|CLOSED)$ ]] &&
@@ -224,6 +258,9 @@ local_branches() {
     if until=$(kept_until "$closed"); then
       note leave recent "branch $b PR #$num merged: kept until $until"; continue
     fi
+    if tracked "$b"; then
+      note leave tracked "branch $b PR #$num merged: open org entry, kept"; continue
+    fi
     if in_pr "$main" "refs/heads/$b" "$head"; then
       note todo branch "$b PR #$num merged: delete branch"
       if run git -C "$main" branch -D "$b"; then n_br=$((n_br + 1)); fi
@@ -267,7 +304,7 @@ summary() {
   local t n=0 items=()
   local -A label=([dirty]=dirty ["no PR"]="no PR" [detached]=detached [unsure]=unsure
                   [branch]="branch with extra commits" [error]="lookup failed"
-                  [open]="open PR" [locked]=locked [recent]=recent)
+                  [open]="open PR" [locked]=locked [recent]=recent [tracked]=tracked)
   echo
   if [ $remote -eq 1 ]; then
     echo "-- $(plural "$n_repos" repo repos), --remote: nothing changed"
@@ -298,7 +335,7 @@ summary() {
     if [ "$n" -gt 0 ]; then line check "$n: $(join "${items[@]}")"; fi
 
     items=() n=0
-    for t in open locked recent; do
+    for t in open locked recent tracked; do
       if [ "${count[leave/$t]:-0}" -gt 0 ]; then items+=("$(plural "${count[leave/$t]}" "${label[$t]}" "${label[$t]}$([ "$t" = open ] && echo s)")"); n=$((n + count[leave/$t])); fi
     done
     if [ "$n" -gt 0 ]; then line leave "$n: $(join "${items[@]}")"; fi
@@ -312,6 +349,7 @@ summary() {
   return 0
 }
 
+org_branches=$(org_branches)
 declare -A seen
 for repo in "${repos[@]}"; do
   # Not a repo (globs match plain folders too), or a repo seen through another worktree.

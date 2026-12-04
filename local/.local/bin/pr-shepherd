@@ -42,7 +42,8 @@ Merges and closes:
   A merged PR whose update has not run yet (seen before "state" was in ACT,
   or while the entry was PAUSED) gets it on the next poll;
 - my PR merged without "state" in ACT, a merged review entry (no :BRANCH:),
-  or a PAUSED entry: a notification naming the command to run;
+  or a PAUSED entry: a notification naming the command to run
+  (/pr-cleanup <PR number>, or /resume-entry <slug> for a review entry);
 - closed without merge: a critical notification, never a run.
 
 A change whose kind is listed in PR_SHEPHERD_ACT (comma-separated, for example
@@ -1505,9 +1506,10 @@ def main(argv):
                 print(f"notified {slug} ({trigger}): closed without merge")
             elif new["state"] == "merged":
                 # "state" is not in ACT, or a review entry: tell me, never run.
-                command = "pr-cleanup" if entry["branch"] else "resume-entry"
-                notify(f"pr-shepherd: {slug}", f"{trigger}, run /{command} {slug}")
-                print(f"notified {slug} ({trigger}): run /{command} {slug}")
+                command = (f"pr-cleanup {entry['number']}" if entry["branch"]
+                           else f"resume-entry {slug}")
+                notify(f"pr-shepherd: {slug}", f"{trigger}, run /{command}")
+                print(f"notified {slug} ({trigger}): run /{command}")
             elif not entry["branch"] or new["author"] != me:
                 # A PR I review or someone else's PR: tell me, never run.
                 notify(f"pr-shepherd: {slug}", trigger)
