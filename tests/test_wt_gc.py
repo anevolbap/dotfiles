@@ -326,11 +326,25 @@ def test_wt_gc_org_ignores_summary(env, tmp_path):
     files = {k: tmp_path / f"{k}.org" for k in ("TASKS_ORG", "WORK_ORG")}
     for f in files.values():
         f.write_text("* Tasks to be reviewed\n* Inbox\n")
+    bin_dir = tmp_path / "emacs-bin"
+    bin_dir.mkdir()
+    (bin_dir / "emacsclient").write_text("#!/bin/sh\necho '\"none\"'\n")
+    (bin_dir / "emacsclient").chmod(0o755)
+    run_env = {**{k: v for k, v in os.environ.items() if k != "TRACK_ENTRY_STATE"},
+               **{k: str(v) for k, v in files.items()},
+               "HOME": str(tmp_path / "org-home"), "PATH": f"{bin_dir}:{os.environ['PATH']}"}
     subprocess.run([str(org)], input=out, text=True, check=True, capture_output=True,
-                   env={**os.environ, **{k: str(v) for k, v in files.items()}})
+                   env=run_env)
     text = files["TASKS_ORG"].read_text()
     assert text.count("- [ ] ") == 1
     assert "no PR" in text and "kept:" not in text and "would remove" not in text
+    assert (tmp_path / "org-home/.local/state/track-entry/TASKS_ORG.org.lock").exists()
+    # Emacs that does not answer: nothing is written.
+    files["TASKS_ORG"].write_text("* Tasks to be reviewed\n* Inbox\n")
+    (bin_dir / "emacsclient").write_text("#!/bin/sh\nexit 1\n")
+    r = subprocess.run([str(org)], input=out, text=True, capture_output=True, env=run_env)
+    assert "Emacs did not answer" in r.stderr + r.stdout
+    assert files["TASKS_ORG"].read_text() == "* Tasks to be reviewed\n* Inbox\n"
 
 
 def test_groups_actions_before_checks_and_open_prs_last(env, tmp_path):

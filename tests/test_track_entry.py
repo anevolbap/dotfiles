@@ -139,6 +139,8 @@ expr = sys.argv[-1]
 with open(os.path.join(d, "emacsclient.log"), "a") as f:
     f.write(expr.replace("\n", " ") + "\n")
 time.sleep(float(os.environ.get("FAKE_EMACS_SLEEP", "0")))
+if os.environ.get("FAKE_EMACS_FAIL"):
+    sys.exit(1)
 if "revert-buffer" in expr:
     print("t")
     sys.exit(0)
@@ -622,3 +624,13 @@ def test_a_run_cannot_add_decide_or_approve_lines_by_hand(env, text):
     run = dict(PR_SHEPHERD_RUN="1", PR_SHEPHERD_SLUG="reject-dates", TRACK_ENTRY_QUEUE=str(queue))
     assert "pending" in env.run("reject-dates", "pending", text, expect=1, **run)
     assert not queue.exists()
+
+
+# One writer: orgwrite.py fails closed when Emacs cannot say
+
+
+def test_emacs_that_fails_to_answer_counts_as_unsaved(env):
+    before = env.projects.read_text()
+    out = env.run("reject-dates", "status", "x", expect=1, FAKE_EMACS_FAIL="1")
+    assert "Emacs did not answer" in out
+    assert env.projects.read_text() == before

@@ -35,10 +35,12 @@ numbers, unique across the scanned files) and NEXT: run /assess-issue. Then
 it removes the line. It needs no GitHub call. With no ticked line it only
 reads ISSUE_QUEUE_ORG and exits, since it runs on every save.
 
-The org file is never written while Emacs has unsaved changes in it, or when
-it cannot be parsed (no top-level heading, two queue entries): the run says
-why, exits 1 and changes nothing. A write replaces the file at once (temp
-file and rename), and only when the entry changed.
+The org file is never written while Emacs has unsaved changes in it, when
+Emacs does not answer, or when it cannot be parsed (no top-level heading, two
+queue entries): the run says why, exits 1 and changes nothing. A write goes
+through orgwrite.py, like track-entry: it takes the same lock file, checks
+that the file did not change since it was read, and replaces it at once
+(temp file and rename), only when the entry changed.
 
 Settings come from the environment, like the other scripts:
 ISSUE_QUEUE_REPOS (space-separated owner/repo), ISSUE_QUEUE_LABELS
@@ -54,6 +56,9 @@ import re
 import subprocess
 import sys
 from datetime import date, timedelta
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import orgwrite  # noqa: E402
 
 HOME = os.path.expanduser("~")
 REPOS = os.environ.get(
@@ -221,31 +226,16 @@ def settle(own, new, today):
     return [head] + plan + body + (["", NEXT] if is_open else []) + [""]
 
 
-def org_unsaved(path):
-    """True when the Emacs daemon has unsaved changes in `path`."""
-    expr = (f'(let ((b (find-buffer-visiting "{path}"))) '
-            "(if (and b (buffer-modified-p b)) \"yes\" \"no\"))")
-    try:
-        r = subprocess.run(["emacsclient", "-e", expr], capture_output=True, text=True,
-                           timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return r.returncode == 0 and r.stdout.strip() == '"yes"'
-
-
 def write_org(path, old, text):
-    """Replace `path` with `text` at once; '' or why it was not written."""
-    if org_unsaved(path):
-        return "Emacs has unsaved changes in it"
-    real = os.path.realpath(path)
-    if open(real).read() != old:
-        return "it changed while issue-queue ran"
-    folder, name = os.path.split(real)
-    tmp = os.path.join(folder, f".{name}.{os.getpid()}.tmp")  # not *.org: the agenda globs those
-    with open(tmp, "w") as f:
-        f.write(text)
-    os.chmod(tmp, os.stat(real).st_mode & 0o7777)
-    os.replace(tmp, real)
+    """Replace `path` with `text` through orgwrite; '' or why it was not written."""
+    def change(lines):
+        if "\n".join(lines) != old:
+            raise orgwrite.Refused("it changed while issue-queue ran")
+        return text.split("\n"), ""
+    try:
+        orgwrite.write(path, change)
+    except orgwrite.Refused as e:
+        return str(e)
     return ""
 
 

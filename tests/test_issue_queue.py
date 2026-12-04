@@ -47,7 +47,7 @@ sys.stdout.write(subprocess.run(["jq", "-r", jq], input=json.dumps(api[path]),
 
 FAKE_EMACSCLIENT = """#!/bin/sh
 echo "$*" >> "$FAKE_GH_DIR/emacsclient.log"
-if [ -n "$FAKE_UNSAVED" ]; then echo '"yes"'; else echo '"no"'; fi
+if [ -n "$FAKE_UNSAVED" ]; then echo '"modified"'; else echo '"none"'; fi
 """
 
 PROJECTS = f"""#+TODO: TODO ONGOING PAUSED | DONE MERGED CANCELLED
@@ -492,3 +492,27 @@ def test_take_unit_turns_ticked_issues_into_entries():
         "ExecStart=%h/.local/bin/issue-queue --take"]
     assert "EnvironmentFile=-%h/.config/issue-queue.env" in lines
     assert "Type=oneshot" in lines
+
+
+def test_take_waits_for_the_lock_of_track_entry(env):
+    import fcntl
+    import time
+    env.add_queue(line(12, mark="X"))
+    lock = env.home / ".local" / "state" / "track-entry" / f"{env.org.name}.lock"
+    lock.parent.mkdir(parents=True)
+    with open(lock, "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        p = subprocess.Popen(["python3", str(SCRIPT), "--take"], env=env.env,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        time.sleep(1)
+        assert p.poll() is None
+    assert p.wait(timeout=30) == 0
+    assert "Issue #12" in env.org.read_text()
+
+
+def test_emacs_that_fails_to_answer_blocks_the_write(env):
+    env.add_queue(line(12, mark="X"))
+    before = env.org.read_bytes()
+    (env.dir / "bin" / "emacsclient").write_text("#!/bin/sh\nexit 1\n")
+    assert "Emacs did not answer" in env.run("--take", expect=1)
+    assert env.org.read_bytes() == before

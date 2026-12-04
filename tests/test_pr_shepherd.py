@@ -134,7 +134,10 @@ NEXT: wait for review.
 """
 
 FAKE_EMACSCLIENT = """#!/bin/sh
-if [ -n "$FAKE_UNSAVED" ]; then echo '"yes"'; else echo '"no"'; fi
+case "$*" in
+  *'"modified"'*) if [ -n "$FAKE_UNSAVED" ]; then echo '"modified"'; else echo '"none"'; fi ;;
+  *) if [ -n "$FAKE_UNSAVED" ]; then echo '"yes"'; else echo '"no"'; fi ;;
+esac
 """
 
 # systemd-run as the poller calls it: options, `--`, the command. It records

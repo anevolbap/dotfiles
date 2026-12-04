@@ -15,17 +15,21 @@ Reported: no PR, unsure, detached, dirty, missing. Open PRs are not reported,
 and neither are locked worktrees: `git worktree lock <path>` means "keep it".
 
 A file is written only when its entry changes, and never while Emacs has
-unsaved changes in it (the next run retries).
+unsaved changes in it or does not answer (the next run retries). The write
+goes through orgwrite.py, like track-entry: the same lock file, a check that
+the file did not change, and a temp file renamed over it.
 
 TASKS_ORG and WORK_ORG override the two files (tests).
 """
 
 import os
 import re
-import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import orgwrite  # noqa: E402
 
 HOME = str(Path.home())
 WORK_ROOT = os.path.join(HOME, "Documents", "work") + os.sep
@@ -89,25 +93,17 @@ def build(items, captured, now):
     return head + drawer + body + [""]
 
 
-def unsaved_in_emacs(path):
-    expr = (
-        f'(let ((b (find-buffer-visiting "{path}"))) '
-        "(and b (buffer-modified-p b) t))"
-    )
-    try:
-        r = subprocess.run(
-            ["emacsclient", "-e", expr], capture_output=True, text=True, timeout=10
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False  # no daemon, so no buffer can hold unsaved changes
-    return r.returncode == 0 and r.stdout.strip() == "t"
-
-
 def update(path, items, now):
-    lines = Path(path).read_text().split("\n")
+    try:
+        return orgwrite.write(path, lambda lines: change(path, lines, items, now))
+    except orgwrite.Refused as e:
+        return f"skipped, {e}"
+
+
+def change(path, lines, items, now):
     found = find_entry(lines)
     if found is None and not items:
-        return "nothing to report"
+        return lines, "nothing to report"
     captured = f"[{now:%Y-%m-%d %a %H:%M}]"
     if found:
         start, end = found
@@ -121,7 +117,7 @@ def update(path, items, now):
             x for x in new if "(updated " not in x
         ]
         if same or (not items and old[0].startswith("** DONE")):
-            return "unchanged"
+            return lines, "unchanged"
     else:
         parent = lines.index(PARENTS[path])
         start = end = next(
@@ -129,11 +125,8 @@ def update(path, items, now):
             len(lines),
         )
         new = build(items, captured, now)
-    if unsaved_in_emacs(path):
-        return "skipped, Emacs has unsaved changes"
     lines[start:end] = new
-    Path(path).write_text("\n".join(lines))
-    return f"{len(items)} leftover(s) written" if items else "entry closed"
+    return lines, f"{len(items)} leftover(s) written" if items else "entry closed"
 
 
 def main():

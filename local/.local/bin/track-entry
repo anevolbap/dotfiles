@@ -48,15 +48,17 @@ Rules, from the track skill:
   gets a new Done: group above Pending: and NEXT:, and any other file a new
   Context sub-heading with a Done: log, above the other sub-headings.
 
-A write takes a lock (TRACK_ENTRY_STATE, default ~/.local/state/track-entry,
-file <org file name>.lock), reads the file again, refuses when Emacs has
-unsaved changes in it, applies the change and checks the result: the drawer is
-intact with the same :SLUG:, at most one NEXT: in the body and none under
-Context, no closed keyword with an open box or NEXT:, and no line outside the
-entry changed. A failed check writes nothing. The file is replaced at once
-(temp file and rename, same mode). If Emacs visits it and the buffer is
-unmodified, the buffer is reverted, so Emacs does not keep a stale copy. One
-line says what changed. Exit 1 when it refuses, 2 on a usage error.
+A write goes through orgwrite.py, the writer issue-queue and wt-gc-org use
+too: it takes the lock of the file (TRACK_ENTRY_STATE, default
+~/.local/state/track-entry, file <org file name>.lock), reads the file again,
+applies the change and checks the result: the drawer is intact with the same
+:SLUG:, at most one NEXT: in the body and none under Context, no closed
+keyword with an open box or NEXT:, and no line outside the entry changed. It
+refuses when Emacs has unsaved changes in the file, or does not answer. A
+failed check writes nothing. The file is replaced at once (temp file and
+rename, same mode). If Emacs visits it and the buffer is unmodified, the
+buffer is reverted, so Emacs does not keep a stale copy. One line says what
+changed. Exit 1 when it refuses, 2 on a usage error.
 
 In a pr-shepherd run (PR_SHEPHERD_RUN set) an op is refused when the slug is
 not PR_SHEPHERD_SLUG, and so are prop, decided, posted, and tick of a decide:
@@ -71,24 +73,22 @@ per line) instead of written. show prints the entry with the queued ops
 applied. pr-shepherd applies the queue with track-entry after the run.
 """
 
-import fcntl
 import json
 import os
 import re
-import subprocess
 import sys
 from datetime import date
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from drafthash import draft_hash  # noqa: E402
+import orgwrite  # noqa: E402
+from orgwrite import Refused  # noqa: E402
 
 HOME = os.path.expanduser("~")
 ORG_FILES = [os.path.expanduser(p) for p in os.environ.get(
     "PR_SHEPHERD_ORG_FILES",
     f"{HOME}/Documents/org/projects.org:{HOME}/Documents/work/org/work.org",
 ).split(":") if p]
-STATE = os.path.expanduser(os.environ.get("TRACK_ENTRY_STATE",
-                                          f"{HOME}/.local/state/track-entry"))
 RUN = bool(os.environ.get("PR_SHEPHERD_RUN"))
 DRAFTS = os.path.join(os.path.dirname(os.environ.get(
     "PR_SHEPHERD_STATE", f"{HOME}/.local/state/pr-shepherd/seen.json")), "drafts")
@@ -104,10 +104,6 @@ NEXT_RE = re.compile(r"^NEXT:")
 ITEM_RE = re.compile(r"^(?:\s*- |\s+\S)")  # a list item or its continuation
 CONTEXT_RE = re.compile(r"^\*+ Context(?:\s+:[\w@#%:]+:)?\s*$")
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
-
-
-class Refused(Exception):
-    pass
 
 
 class Usage(Exception):
@@ -418,34 +414,6 @@ def check_args(op, args):
         raise Refused("text must be one line")
 
 
-def elisp_string(s):
-    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
-
-
-def emacs(expr):
-    try:
-        r = subprocess.run(["emacsclient", "-e", expr], capture_output=True, text=True,
-                           timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    return r.stdout.strip().strip('"') if r.returncode == 0 else ""
-
-
-def buffer_state(path):
-    """'modified', 'clean', or 'none' when Emacs does not visit `path` or
-    does not answer."""
-    state = emacs(f"(let ((b (find-buffer-visiting {elisp_string(path)}))) "
-                  '(cond ((null b) "none") ((buffer-modified-p b) "modified") (t "clean")))')
-    return state if state in ("modified", "clean") else "none"
-
-
-def revert(path):
-    """Revert the buffer of `path`, only if it is still unmodified."""
-    emacs(f"(let ((b (find-buffer-visiting {elisp_string(path)}))) "
-          "(when (and b (not (buffer-modified-p b))) "
-          "(with-current-buffer b (revert-buffer t t t)) t))")
-
-
 def apply(lines, name, slug, op, args):
     """(new lines, what it did) after the op on the entry with `slug`; raises
     Refused when the entry is missing or would break."""
@@ -488,28 +456,7 @@ def queued(lines, name, slug):
 
 def write(path, slug, op, args):
     name = os.path.basename(path)
-    real = os.path.realpath(path)
-    os.makedirs(STATE, exist_ok=True)
-    with open(os.path.join(STATE, f"{name}.lock"), "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        old = open(real).read()
-        if buffer_state(path) == "modified":
-            raise Refused(f"Emacs has unsaved changes in {name}, save it first")
-        lines = old.split("\n")
-        new, did = apply(lines, name, slug, op, args)
-        if new == lines:
-            return did
-        if open(real).read() != old:
-            raise Refused(f"{name} changed while track-entry ran, run it again")
-        folder = os.path.dirname(real)
-        tmp = os.path.join(folder, f".{os.path.basename(real)}.{os.getpid()}.tmp")  # not *.org
-        with open(tmp, "w") as f:
-            f.write("\n".join(new))
-        os.chmod(tmp, os.stat(real).st_mode & 0o7777)
-        os.replace(tmp, real)
-        if buffer_state(path) == "clean":
-            revert(path)
-    return did
+    return orgwrite.write(path, lambda lines: apply(lines, name, slug, op, args))
 
 
 def main(argv):
