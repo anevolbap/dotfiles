@@ -8,6 +8,7 @@ FAKE_EMACS_SLEEP seconds per call, and logs every expression it gets.
 """
 
 import importlib.machinery
+import json
 import importlib.util
 import os
 import subprocess
@@ -517,3 +518,24 @@ def test_concurrent_writers_serialize(env):
     assert [p.returncode for p in procs] == [0, 0], outs
     lines = entry(env.projects, "reject-dates")
     assert "- [ ] step 1" in lines and "- [ ] step 2" in lines
+
+
+# Unattended runs: the org files are read-only in the sandbox, so ops queue
+
+
+def test_run_ops_queue_and_are_checked_but_not_written(env):
+    queue = env.dir / "drafts" / "track-entry.jsonl"
+    run = dict(PR_SHEPHERD_RUN="1", PR_SHEPHERD_SLUG="reject-dates", TRACK_ENTRY_QUEUE=str(queue))
+    before = env.projects.read_text()
+    assert "queued" in env.run("reject-dates", "status", "review addressed", **run)
+    assert "queued" in env.run("reject-dates", "tick", "address review", **run)
+    assert env.projects.read_text() == before
+    assert [json.loads(x) for x in queue.read_text().splitlines()] == [
+        ["reject-dates", "status", "review addressed"],
+        ["reject-dates", "tick", "address review"]]
+    # show includes the queued ops; an op that no longer applies is refused.
+    shown = env.run("reject-dates", "show", **run)
+    assert ":STATUS: review addressed" in shown and "- [X] address review" in shown
+    assert "no open box" in env.run("reject-dates", "tick", "address review", expect=1, **run)
+    assert len(queue.read_text().splitlines()) == 2
+    assert env.emacs_log() == []

@@ -59,14 +59,26 @@ NEXT: x
 
 
 FAKE_CLAUDE = r"""#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, subprocess, sys, time
 d = os.environ["FAKE_GH_DIR"]
 state = os.environ["PR_SHEPHERD_STATE"]
+drafts = os.environ.get("PR_SHEPHERD_DRAFTS", "")
+found = {name: os.path.exists(os.path.join(drafts, name))
+         for name in ("publish.json", "track-entry.jsonl")}
+script = subprocess.run(["sh", "-c", os.environ.get("FAKE_CLAUDE_SCRIPT", "true")],
+                        capture_output=True, text=True)
+org = os.environ["PR_SHEPHERD_ORG_FILES"].split(":")[0]
 with open(os.path.join(d, "claude-calls.jsonl"), "a") as f:
     f.write(json.dumps({"args": sys.argv[1:], "cwd": os.getcwd(),
                         "config": os.environ.get("CLAUDE_CONFIG_DIR"),
                         "run": os.environ.get("PR_SHEPHERD_RUN"),
                         "path": os.environ.get("PATH"),
+                        "env": {k: os.environ.get(k) for k in (
+                            "PR_SHEPHERD_SLUG", "PR_SHEPHERD_DRAFTS", "PR_SHEPHERD_WORKTREE",
+                            "PR_SHEPHERD_BRANCH", "GH_CONFIG_DIR", "GH_TOKEN", "GITHUB_TOKEN",
+                            "TRACK_ENTRY_QUEUE")},
+                        "found": found, "script": script.stdout + script.stderr,
+                        "org": open(org).read(),
                         "seen": json.load(open(state)) if os.path.exists(state) else None})
             + "\n")
 time.sleep(float(os.environ.get("FAKE_CLAUDE_SLEEP", "0")))
@@ -95,6 +107,29 @@ FAKE_EMACSCLIENT = """#!/bin/sh
 if [ -n "$FAKE_UNSAVED" ]; then echo '"yes"'; else echo '"no"'; fi
 """
 
+# systemd-run as the poller calls it: options, `--`, the command. It records
+# the call, applies --setenv, --working-directory and UnsetEnvironment=, and
+# runs the command in place (no sandbox).
+FAKE_SYSTEMD_RUN = r"""#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+cut = args.index("--")
+opts, cmd = args[:cut], args[cut + 1:]
+with open(os.path.join(os.environ["FAKE_GH_DIR"], "systemd-run.jsonl"), "a") as f:
+    f.write(json.dumps(args) + "\n")
+env = dict(os.environ)
+for o in opts:
+    if o.startswith("--setenv="):
+        k, _, v = o[len("--setenv="):].partition("=")
+        env[k] = v
+    elif o.startswith("--working-directory="):
+        os.chdir(o.split("=", 1)[1])
+    elif o.startswith("--property=UnsetEnvironment="):
+        for k in o.split("=", 2)[2].split():
+            env.pop(k, None)
+os.execvpe(cmd[0], cmd, env)
+"""
+
 
 def person(login, association="MEMBER", kind=None):
     """User fields of a review or comment; a login ending in [bot] is a bot."""
@@ -119,6 +154,8 @@ class Env:
         bin_dir.mkdir()
         for name, text in (("gh", FAKE_GH), ("claude", FAKE_CLAUDE),
                            ("emacsclient", FAKE_EMACSCLIENT),
+                           ("systemd-run", FAKE_SYSTEMD_RUN),
+                           ("systemctl", f'#!/bin/sh\necho "$*" >> {tmp_path}/systemctl.log\n'),
                            ("notify-send", f'#!/bin/sh\necho "$*" >> {tmp_path}/notify.log\n')):
             (bin_dir / name).write_text(text)
             (bin_dir / name).chmod(0o755)
@@ -131,6 +168,10 @@ class Env:
         for config in (".claude", ".claude-work"):
             (self.home / config).mkdir(parents=True)
             (self.home / config / "settings.json").write_text(json.dumps(SETTINGS))
+        # Runs find the scripts of this checkout in ~/.local/bin.
+        (self.home / ".local" / "bin").mkdir(parents=True)
+        for name in ("track-entry", "orgwrite.py"):
+            (self.home / ".local" / "bin" / name).symlink_to(SCRIPT.parent / name)
         self.env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", HOME=str(self.home),
                         FAKE_GH_DIR=str(tmp_path), PR_SHEPHERD_ORG_FILES=str(self.org),
                         PR_SHEPHERD_STATE=str(self.state),
@@ -147,6 +188,16 @@ class Env:
         if not path.exists():
             return []
         return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def sandboxes(self):
+        """The argument lists systemd-run got."""
+        path = self.dir / "systemd-run.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def drafts(self, slug="reject-duplicate-dates"):
+        return self.state.parent / "drafts" / slug
 
     def add_entry(self, number, slug, keyword="ONGOING", worktree=True):
         """Another entry, for PR `number`, with branch feat/<slug> checked out."""
@@ -475,7 +526,7 @@ def test_ticked_decision_starts_a_run(env):
     assert "- [X] decide: rename x (recommended: keep)" in prompt
     assert "reply text" not in prompt
     assert "Critical decisions are for Pablo" in prompt
-    assert str(env.state.parent / "drafts") in call["args"]
+    assert str(env.drafts()) in call["args"]
 
 
 def test_same_ticks_run_once(env):
@@ -729,7 +780,7 @@ def test_runs_get_a_narrow_allowlist_and_cannot_edit_guard_rails(env):
     assert "`uv run pytest`, `uv run pre-commit`" in args[-1]
     # The tracker changes only through track-entry. The org file is outside
     # HOME here, and `//` starts an absolute path in a permission rule.
-    assert "Bash(track-entry:*)" in allowed and "Bash(pr-gate:*)" in allowed
+    assert "Bash(track-entry:*)" in allowed and "Bash(pr-gate:*)" not in allowed
     assert f"Edit(/{env.org})" in denied and f"Write(/{env.org})" in denied
 
 
@@ -754,7 +805,7 @@ def test_prompts_gate_every_push(env):
         assert "Before any push, run `pr-gate` in the worktree" in prompt
         assert "If it fails, fix the cause, commit, and run it again" in prompt
         assert "Never push without it" in prompt
-        assert "`track-entry` and `pr-gate` work" in prompt
+        assert "no GitHub access" in prompt
     assert len(env.calls()) == 2
 
 
@@ -775,7 +826,7 @@ def test_prompts_update_the_tracker_only_through_track_entry(env):
     assert len(prompts) == 3
     for prompt in prompts:
         assert "only with `track-entry reject-duplicate-dates <op>`" in prompt
-        assert "Never edit the org files" in prompt
+        assert "The org files are read-only here" in prompt
         assert "=command=" in prompt  # no backticks or $( in the text
     run, decide, merge = prompts
     for prompt in (run, decide):
@@ -1021,3 +1072,93 @@ def test_paused_entry_gets_no_decision_run(env):
     assert line == "pr-shepherd: reject-duplicate-dates run skipped: the entry is PAUSED"
     env.org.write_text(env.org.read_text().replace("** PAUSED [[", "** ONGOING [[", 1))
     assert "decided reject-duplicate-dates" in env.run("--decisions")
+
+
+# The sandbox: a run has no GitHub access and cannot write its guard rails
+
+
+def props(args, key):
+    """The paths of one systemd-run property, in the order given."""
+    out = []
+    for a in args[:args.index("--")]:
+        if a.startswith(f"--property={key}="):
+            out += a.split("=", 2)[2].split()
+    return out
+
+
+def test_runs_start_in_a_systemd_sandbox(env):
+    env.env.update(GH_TOKEN="secret", GITHUB_TOKEN="secret")
+    env.run("--run-one", "reject-duplicate-dates")
+    [args] = env.sandboxes()
+    assert args[:5] == ["--user", "--wait", "--pipe", "--collect", "--quiet"]
+    assert f"--working-directory={env.worktree}" in args
+    assert "--unit=pr-shepherd-run-reject-duplicate-dates" in args
+    assert args[args.index("--") + 1] == env.env["PR_SHEPHERD_CLAUDE"]
+    home, common = env.home, env.clone / ".git"
+    readonly = props(args, "ReadOnlyPaths")
+    for path in (f"{home}/.local/bin", f"{home}/.local/state", f"{home}/.config",
+                 f"{home}/Documents/repos-mios/dotfiles",
+                 f"{home}/Documents/repos-mios/dotfiles-personal", str(env.org),
+                 f"{home}/.claude/settings.json", f"{home}/.claude/settings.local.json",
+                 f"{home}/.claude/agents", f"{home}/.claude/commands", f"{home}/.claude/skills",
+                 f"{home}/.claude/hooks", f"{common}/pr-gate", f"{common}/config",
+                 f"{common}/hooks", f"{env.worktree}/.git"):
+        assert path in readonly or f"-{path}" in readonly, path
+    hidden = props(args, "InaccessiblePaths")
+    for path in (f"{home}/.config/gh", f"{home}/.ssh", f"{home}/.gnupg",
+                 f"/run/user/{os.getuid()}"):
+        assert path in hidden or f"-{path}" in hidden, path
+    writable = props(args, "ReadWritePaths")
+    for path in (env.worktree, env.drafts(), common, home / ".claude"):
+        assert str(path) in writable, path
+    assert {"GH_TOKEN", "GITHUB_TOKEN", "SSH_AUTH_SOCK"} <= set(props(args, "UnsetEnvironment"))
+    assert "--property=PrivateTmp=yes" in args
+    [call] = env.calls()
+    assert call["env"]["GH_TOKEN"] is None and call["env"]["GITHUB_TOKEN"] is None
+    assert call["env"]["PR_SHEPHERD_SLUG"] == "reject-duplicate-dates"
+    assert call["env"]["PR_SHEPHERD_DRAFTS"] == str(env.drafts())
+    gh_config = Path(call["env"]["GH_CONFIG_DIR"])
+    assert gh_config.is_dir() and list(gh_config.iterdir()) == []
+    assert str(gh_config) in readonly or f"-{gh_config}" in readonly
+
+
+def test_runs_have_no_gh_and_git_by_subcommand(env):
+    env.run("--run-one", "reject-duplicate-dates")
+    args = env.calls()[0]["args"]
+    allowed = args[args.index("--allowedTools") + 1:args.index("--disallowedTools")]
+    assert not {"Bash(gh:*)", "Bash(git:*)", "Bash(sed -n:*)", "Bash(pr-gate:*)", "Bash(cp:*)",
+                "Bash(awk:*)"} & set(allowed)
+    for sub in ("status", "diff", "log", "show", "add", "commit", "restore", "rm", "mv",
+                "stash", "rev-parse", "merge-base", "fetch", "switch"):
+        assert f"Bash(git {sub}:*)" in allowed, sub
+    assert "Bash(git branch --show-current)" in allowed
+    assert {"Bash(rm:*)", "Bash(track-entry:*)", "Bash(uv run pytest:*)"} <= set(allowed)
+
+
+def test_tracker_ops_of_a_run_are_applied_after_it(env):
+    env.env["FAKE_CLAUDE_SCRIPT"] = (
+        "track-entry reject-duplicate-dates status 'review addressed'")
+    before = env.org.read_text()
+    env.run("--run-one", "reject-duplicate-dates")
+    [call] = env.calls()
+    assert "queued" in call["script"] and call["org"] == before
+    assert ":STATUS: review addressed" in env.org.read_text()
+    assert not (env.drafts() / "track-entry.jsonl").exists()
+
+
+def test_stale_publish_and_queue_files_are_removed_before_a_run(env):
+    env.drafts().mkdir(parents=True)
+    for name in ("publish.json", "track-entry.jsonl"):
+        (env.drafts() / name).write_text("{}\n")
+    env.run("--run-one", "reject-duplicate-dates")
+    [call] = env.calls()
+    assert call["env"]["PR_SHEPHERD_DRAFTS"] == str(env.drafts())
+    assert call["found"] == {"publish.json": False, "track-entry.jsonl": False}
+
+
+def test_timed_out_run_stops_its_unit(env):
+    env.env.update(PR_SHEPHERD_TIMEOUT="1", FAKE_CLAUDE_SLEEP="3")
+    env.run("--run-one", "reject-duplicate-dates", expect=1)
+    log = (env.dir / "systemctl.log").read_text()
+    assert "--user stop pr-shepherd-run-reject-duplicate-dates" in log
+    assert "--property=RuntimeMaxSec=1" in env.sandboxes()[0]
