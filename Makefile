@@ -4,7 +4,7 @@ DOTFILES_DIR := $(shell pwd)
 EMACS_TARGET  := $(HOME)/.emacs.d
 CRKBD_TARGET  := $(HOME)/qmk_firmware/keyboards/crkbd/keymaps/anevolbap
 
-.PHONY: emacs check delete crkbd local claude dunst sway system apt-hook test help
+.PHONY: emacs check delete crkbd local claude dunst sway system apt-hook git-hooks test help
 
 # Default target: show available targets
 help:
@@ -19,6 +19,7 @@ help:
 	@echo "  sway    — install sway config (~/.config/sway/config)"
 	@echo "  system  — install systemd-sleep hooks (requires sudo)"
 	@echo "  apt-hook — install the apt hook that stops installs that would not fit on / (requires sudo)"
+	@echo "  git-hooks — install the pre-push hook that runs dotfiles-doctor (from the main checkout)"
 	@echo "  test    — run the script tests (pytest)"
 
 # Install / re-create symlinks for Emacs config
@@ -73,6 +74,12 @@ apt-hook:
 		/usr/local/sbin/apt-space-guard
 	sudo install -m 644 -o root -g root $(DOTFILES_DIR)/system/apt/99apt-space-guard \
 		/etc/apt/apt.conf.d/99apt-space-guard
+
+# pre-push hook that runs dotfiles-doctor. Links into the main checkout's
+# .git/hooks, which every worktree shares, so run it from the main checkout.
+git-hooks:
+	ln -sfn $(DOTFILES_DIR)/git-hooks/pre-push \
+		"$$(git rev-parse --path-format=absolute --git-common-dir)/hooks/pre-push"
 
 # Tests for the scripts in local/.local/bin
 test:

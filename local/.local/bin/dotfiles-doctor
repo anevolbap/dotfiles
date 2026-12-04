@@ -1,0 +1,519 @@
+#!/usr/bin/env python3
+"""
+dotfiles-doctor: check this public dotfiles repo before something private
+reaches GitHub.
+
+The repo is public.  Feeds, radios, work commands and nicknames on other
+platforms live in the private dotfiles-personal overlay and must never show
+up here, in a file or in any commit.  This script reads the repo, changes
+nothing, and prints one line per check with the command that fixes it.  It
+never prints a matched private value, only where it is.
+"""
+
+EPILOG = """\
+checks (dotfiles-doctor --list explains each one):
+{checks}
+
+examples:
+  dotfiles-doctor                       all checks on the repo this script is in
+  dotfiles-doctor --quiet               only what needs attention
+  dotfiles-doctor --only secrets,private
+  dotfiles-doctor --json | jq .worst    the same report as JSON
+  dotfiles-doctor --agent               ask claude to review the commits since
+                                        the last review (it reads, you fix)
+  dotfiles-doctor --mark-reviewed       record HEAD as reviewed
+
+private lists (from the overlay, read when present):
+  ~/.emacs.d/rss-feeds, ~/.emacs.d/radios   every URL in them
+  ~/.config/dotfiles-doctor/private-terms   one term per line, # for comments,
+                                            matched without case
+
+pre-push hook:
+  git-hooks/pre-push runs the secrets, private, refs and emails checks on the
+  commits a push would send, and stops the push on CRIT or ERR.
+  Install: make git-hooks
+
+results:
+  ok     nothing to do           skip   the tool is not installed
+  warn   act soon                CRIT   act now: do not push
+  ERR    the check could not run.  It never guesses ok.
+
+exit status:
+  0 all ok or skipped, 1 a warning, 2 critical, 3 a check could not run,
+  64 bad command line
+"""
+
+import argparse
+import contextlib
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import traceback
+from pathlib import Path
+
+try:
+    import doctorlib
+    from doctorlib import CRIT, ERROR, OK, WARN, Broken, Missing, Parser, check_name
+except ImportError as e:
+    print(f"dotfiles-doctor: cannot import doctorlib ({e}); run make local", file=sys.stderr)
+    sys.exit(3)
+
+PROG = "dotfiles-doctor"
+# The repo this script lives in: <repo>/local/.local/bin/dotfiles-doctor.
+REPO = Path(__file__).resolve().parents[3]
+BASE = "refs/remotes/origin/main"
+REVIEWED = "refs/doctor/reviewed"  # outside refs/tags, so push --tags never sends it
+MAX_ROWS = 10  # per check, so a bad commit does not flood the screen
+
+# Shapes of secrets.  Each is written so that its own source does not match.
+SECRETS = {
+    "github-token": r"\b(gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})",
+    "github-raw-token": r"\?token=GHSAT[A-Z0-9]",
+    "aws-key": r"\bAKIA[0-9A-Z]{16}\b",
+    "private-key": r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+    "slack-token": r"\bxox[abprs]-[A-Za-z0-9-]{10,}",
+    "api-key": r"\bsk-(ant-)?[A-Za-z0-9_-]{20,}",
+    "google-key": r"\bAIza[0-9A-Za-z_-]{35}\b",
+    "url-password": r"\b[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@",
+    "claude-session": r"claude\.ai/code/session_",
+}
+SECRET_RES = [(name, re.compile(p)) for name, p in SECRETS.items()]
+
+URL = re.compile(r"https?://[^\s\"')]+")
+JUNK = re.compile(r"(~|\.orig|\.rej|\.bak|\.swp)$|(^|/)\.#|(^|/)#[^/]*#$")
+NOREPLY = re.compile(r"(@users\.noreply\.github\.com|^noreply@github\.com)$")
+
+
+def git(*args):
+    """stdout of git in the repo.  Unlike doctorlib.run, a failed git is Broken:
+    an empty log from a bad ref must not read as "nothing found"."""
+    try:
+        p = subprocess.run(["git", "-C", str(ARGS.repo), *args], capture_output=True, text=True,
+                           errors="surrogateescape", check=False, env=dict(os.environ, LC_ALL="C"))
+    except FileNotFoundError:
+        raise Missing("git not found") from None
+    if p.returncode:
+        err = p.stderr.strip().splitlines()
+        raise Broken(f"git {args[0]} failed: {err[-1] if err else f'exit {p.returncode}'}")
+    return p.stdout
+
+
+def git_ok(*args):
+    """True when the git command exits 0 (run() hides the exit status)."""
+    return subprocess.run(["git", "-C", str(ARGS.repo), *args], capture_output=True,
+                          check=False).returncode == 0
+
+
+def private_terms():
+    """[(label, compiled regex)] from the overlay lists; Missing if there are none."""
+    home = Path.home()
+    lists = [("feed", home / ".emacs.d/rss-feeds"), ("radio", home / ".emacs.d/radios")]
+    terms, found = [], False
+    for kind, path in lists:
+        if not path.exists():
+            continue
+        found = True
+        for n, line in enumerate(path.read_text().splitlines(), 1):
+            terms += [(f"{kind} {path.name}:{n}", re.compile(re.escape(u))) for u in URL.findall(line)]
+    path = home / ".config/dotfiles-doctor/private-terms"
+    if path.exists():
+        found = True
+        for n, line in enumerate(path.read_text().splitlines(), 1):
+            line = line.strip()
+            if line and not line.startswith("#"):
+                terms.append((f"term {path.name}:{n}", re.compile(re.escape(line), re.I)))
+    if not found:
+        raise Missing("no private lists (rss-feeds, radios, private-terms): install the overlay")
+    return terms
+
+
+def revs():
+    return ARGS.revs or ["--branches", "--tags"]
+
+
+def scan_texts():
+    """Yield (where, text) for every line a push could publish.
+
+    Added lines of every commit, every commit message and, when no --revs are
+    given, the files in the working tree that git would commit.
+    """
+    sha, path, n = "", "", 0
+    out = git("log", "-p", "--no-color", "--no-ext-diff", "--format=%x00%h", *revs())
+    for line in out.splitlines():
+        if line.startswith("\0"):
+            sha = line[1:]
+        elif line.startswith("+++ "):
+            path = line[6:] if line.startswith("+++ b/") else line[4:]
+        elif line.startswith("@@"):
+            m = re.match(r"@@ -\S+ \+(\d+)", line)
+            n = int(m.group(1)) if m else 0
+        elif line.startswith("+"):
+            yield f"{sha} {path}:{n}", line[1:]
+            n += 1
+        elif line.startswith(" "):
+            n += 1
+    out = git("log", "--format=%x00%h%n%B", *revs())
+    for chunk in out.split("\0")[1:]:
+        sha, _, body = chunk.partition("\n")
+        for n, line in enumerate(body.splitlines(), 1):
+            yield f"{sha} message:{n}", line
+    if ARGS.revs:
+        return
+    files = git("ls-files", "-z", "--cached", "--others", "--exclude-standard").split("\0")
+    for name in filter(None, files):
+        path = ARGS.repo / name
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            text = path.read_text(errors="strict")
+        except (UnicodeDecodeError, OSError):
+            continue  # binary or unreadable: nothing a regex would find
+        for n, line in enumerate(text.splitlines(), 1):
+            yield f"tree {name}:{n}", line
+
+
+def scan(patterns):
+    """Rows (where, label) for every line one of the patterns matches."""
+    hits = []
+    for where, line in scan_texts():
+        hits += [(where, label) for label, rx in patterns if rx.search(line)]
+    return hits
+
+
+def hit_rows(hits, what, fix):
+    if not hits:
+        return [(OK, f"no {what}", None)]
+    rows = [(CRIT, f"{label} at {where}", None) for where, label in hits[:MAX_ROWS]]
+    if len(hits) > MAX_ROWS:
+        rows.append((CRIT, f"and {len(hits) - MAX_ROWS} more", None))
+    level, msg, _ = rows[-1]
+    rows[-1] = (level, msg, fix)
+    return rows
+
+
+FIX_LEAK = ("remove it from the file; if it is in a commit that is not pushed, "
+            "amend or rebase it out; if it is pushed, rotate the secret")
+
+
+def check_secrets(args):
+    """Secret shapes in commits, commit messages and the working tree.
+
+    Tokens (GitHub, AWS, Slack, Google, API keys), private keys, passwords in
+    URLs and claude.ai session links.  Only lines a commit adds count, so a
+    commit that removes a secret is not a new hit.  Prints the pattern name
+    and where, never the value.
+    """
+    return hit_rows(scan(SECRET_RES), "secrets", FIX_LEAK)
+
+
+def check_private(args):
+    """Feeds, radios and private terms in commits, messages and the working tree.
+
+    The lists come from the overlay: every URL in ~/.emacs.d/rss-feeds and
+    ~/.emacs.d/radios, and each line of ~/.config/dotfiles-doctor/private-terms
+    (employer names, work commands, nicknames), matched without case.  The
+    hit names the list line, never the value.  Skipped when no list exists.
+    """
+    return hit_rows(scan(private_terms()), "private terms",
+                    FIX_LEAK.replace("rotate the secret", "rewrite history with git filter-repo "
+                                     "--replace-text, then force push"))
+
+
+def has_base(rev):
+    return git_ok("merge-base", rev, BASE)
+
+
+def check_refs(args):
+    """Refs that would publish history the public repo must not have.
+
+    The public history was rewritten; the old one lives only in a private
+    repo.  A branch or tag with no common commit with origin/main is that
+    old history (CRIT).  Also warns about refs/original/ left by a rewrite
+    and about remote branches other than main.  Reads local refs only: run
+    git fetch first for a fresh view of the remote.
+    """
+    if not git_ok("rev-parse", "--verify", "-q", BASE):
+        raise Missing(f"no {BASE.removeprefix('refs/remotes/')} to compare with: git fetch origin")
+    if args.revs:
+        bad = [r for r in args.revs if not has_base(r)]
+        if bad:
+            return [(CRIT, f"{r[:12]} shares no history with origin/main", "do not push it")
+                    for r in bad]
+        return [(OK, f"{len(args.revs)} pushed commit(s) share history with origin/main", None)]
+    res = []
+    refs = git("for-each-ref", "--format=%(refname)", "refs/heads", "refs/tags",
+               "refs/original", "refs/remotes").split()
+    for ref in refs:
+        short = ref.removeprefix("refs/")
+        if ref.startswith("refs/original/"):
+            res.append((WARN, f"{short} left by a history rewrite", f"git update-ref -d {ref}"))
+        elif ref.startswith("refs/remotes/"):
+            if not ref.endswith(("/main", "/HEAD")):
+                res.append((WARN, f"remote branch {short.removeprefix('remotes/')}",
+                            f"check it, then git push origin --delete {ref.split('/', 3)[3]}"))
+        elif not has_base(ref):
+            res.append((CRIT, f"{short} shares no history with origin/main",
+                        f"never push it; keep it in the private repo, then git update-ref -d {ref}"))
+    return res or [(OK, f"{len(refs)} refs, all share history with origin/main", None)]
+
+
+def check_emails(args):
+    """Author and committer emails that are not a GitHub noreply address.
+
+    Commits use the noreply address on purpose.  A commit made with another
+    email would publish it.  Also warns when git config user.email in this
+    repo is not a noreply address, before the next commit.
+    """
+    res = []
+    out = git("log", "--format=%h %ae %ce", *revs())
+    for line in out.splitlines():
+        sha, *emails = line.split()
+        if any(not NOREPLY.search(e) for e in emails):
+            res.append((CRIT, f"{sha} has an author or committer email that is not noreply",
+                        "git commit --amend --reset-author, or rebase; never push it"))
+    if not args.revs and not NOREPLY.search(git("config", "--default", "", "user.email").strip()):
+        res.append((WARN, "git config user.email is not a noreply address",
+                    "git config --global user.email <id>+<user>@users.noreply.github.com"))
+    if res[MAX_ROWS:]:
+        res = res[:MAX_ROWS] + [(CRIT, f"and {len(res) - MAX_ROWS} more", None)]
+    return res or [(OK, f"{len(out.splitlines())} commits, all noreply", None)]
+
+
+def check_untracked(args):
+    """Files git does not track or ignore, and tracked backup files.
+
+    An untracked file is one git add away from being public.  Backup and
+    merge leftovers (*~, .#*, *.orig, *.rej, *.bak, *.swp) should never be
+    tracked.
+    """
+    res = []
+    others = git("ls-files", "-z", "--others", "--exclude-standard").split("\0")
+    others = list(filter(None, others))
+    if others:
+        shown = ", ".join(others[:5]) + (f" and {len(others) - 5} more" if len(others) > 5 else "")
+        res.append((WARN, f"{len(others)} untracked: {shown}",
+                    "commit it, add it to .gitignore, or move it to the overlay"))
+    junk = [f for f in git("ls-files", "-z").split("\0") if f and JUNK.search(f)]
+    if junk:
+        res.append((WARN, f"tracked backup files: {', '.join(junk)}", "git rm --cached <file>"))
+    return res or [(OK, "nothing untracked", None)]
+
+
+def check_readme(args):
+    """README lists every script in local/.local/bin and every timer and path unit.
+
+    A script is listed when its name appears in backticks; a unit when its
+    file name appears anywhere.
+    """
+    readme = (args.repo / "README.md").read_text()
+    bindir = args.repo / "local/.local/bin"
+    units = args.repo / "local/.config/systemd/user"
+    scripts = [p.name for p in sorted(bindir.iterdir()) if p.is_file()]
+    missing = [s for s in scripts if f"`{s}`" not in readme]
+    timers = sorted(p.name for p in units.iterdir() if p.suffix in (".timer", ".path"))
+    missing += [u for u in timers if u not in readme]
+    if missing:
+        return [(WARN, f"not in README: {', '.join(missing)}",
+                 "add a line for each to README.md")]
+    return [(OK, f"{len(scripts)} scripts and {len(timers)} units listed", None)]
+
+
+def emacs(*lisp, timeout=120):
+    """Run emacs --batch; returns its stdout and stderr together."""
+    cmd = ["emacs", "-Q", "--batch", *[a for form in lisp for a in ("--eval", form)]]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    except FileNotFoundError:
+        raise Missing("emacs not found") from None
+    except subprocess.TimeoutExpired:
+        raise Broken(f"emacs timed out after {timeout}s") from None
+    return p.returncode, p.stdout + p.stderr
+
+
+def code_lines(text):
+    """Lines without blank lines or whitespace differences, as diff -w -B would see them."""
+    return [" ".join(l.split()) for l in text.splitlines() if l.strip()]
+
+
+def check_tangle(args):
+    """settings.org tangles to the same code as settings.el.
+
+    Both are tracked, and either can be edited by hand.  Tangles a copy in
+    a temporary directory and compares, ignoring blank lines and spaces.
+    """
+    org = args.repo / "emacs/settings.org"
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp) / "settings.org"
+        copy.write_text(org.read_text())
+        rc, out = emacs("(require 'org)", "(require 'ob-tangle)",
+                        f"(org-babel-tangle-file {json.dumps(str(copy))})")
+        tangled = Path(tmp) / "settings.el"
+        if rc or not tangled.exists():
+            raise Broken(f"tangle failed: {out.strip().splitlines()[-1] if out.strip() else rc}")
+        new = code_lines(tangled.read_text())
+    old = code_lines((args.repo / "emacs/settings.el").read_text())
+    if new == old:
+        return [(OK, f"settings.el matches settings.org ({len(old)} lines)", None)]
+    first = next((i for i, (a, b) in enumerate(zip(new, old)) if a != b), min(len(new), len(old)))
+    return [(WARN, f"settings.el differs from tangled settings.org from code line {first + 1}",
+             "port the edit to the other file, then tangle settings.org (C-c C-v t)")]
+
+
+def check_syntax(args):
+    """Emacs Lisp parens, bash -n on shell scripts, Python compiles.
+
+    Covers emacs/*.el and every tracked file whose first line names bash,
+    sh or python.  Emacs Lisp is skipped when emacs is missing.
+    """
+    res, shells, pythons = [], [], []
+    for name in filter(None, git("ls-files", "-z").split("\0")):
+        path = args.repo / name
+        if path.is_symlink() or not path.is_file():
+            continue
+        with open(path, "rb") as f:
+            first = f.readline(200)
+        if name.endswith(".py") or re.match(rb"#!.*python", first):
+            pythons.append(path)
+        elif re.match(rb"#!.*\b(ba)?sh\b", first) or name.endswith(".sh"):
+            shells.append(path)
+    bad = [p for p in shells if subprocess.run(["bash", "-n", str(p)], capture_output=True,
+                                               check=False).returncode]
+    for p in pythons:
+        try:
+            compile(p.read_bytes(), str(p), "exec")
+        except SyntaxError:
+            bad.append(p)
+    els = sorted((args.repo / "emacs").glob("*.el"))
+    try:
+        files = " ".join(json.dumps(str(p)) for p in els)
+        _, out = emacs(f"""(dolist (f (list {files}))
+                             (with-temp-buffer
+                               (insert-file-contents f)
+                               (emacs-lisp-mode)
+                               (condition-case nil (check-parens)
+                                 (error (princ (format "BAD %s\\n" f))))))""")
+        bad += [Path(l[4:]) for l in out.splitlines() if l.startswith("BAD ")]
+    except Missing as e:
+        res.append((doctorlib.SKIP, f"emacs lisp: {e}", None))
+    checked = f"{len(shells)} shell, {len(pythons)} python, {len(els)} lisp files"
+    if bad:
+        names = ", ".join(str(p.relative_to(args.repo)) for p in bad)
+        res.append((WARN, f"syntax errors in {names}", "bash -n / python3 -m py_compile / M-x check-parens"))
+    else:
+        res.append((OK, checked, None))
+    return res
+
+
+CHECKS = [check_secrets, check_private, check_refs, check_emails,
+          check_untracked, check_readme, check_tangle, check_syntax]
+
+ARGS = None  # set in main(); git() reads the repo from it
+
+
+def main():
+    global ARGS
+    checks = "\n".join(f"  {check_name(fn):<10} {doctorlib.summary(fn)}" for fn in CHECKS)
+    ap = Parser(prog=PROG, description=__doc__.strip().splitlines()[0],
+                epilog=EPILOG.format(checks=checks),
+                formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--repo", type=Path, default=REPO,
+                    help="the repo to check (default: the one this script is in)")
+    ap.add_argument("--list", action="store_true", help="explain every check and exit")
+    pick = ap.add_mutually_exclusive_group()
+    pick.add_argument("--only", type=doctorlib.names_type(CHECKS), metavar="CHECKS",
+                      help="run only these checks (comma list)")
+    pick.add_argument("--skip", type=doctorlib.names_type(CHECKS), metavar="CHECKS",
+                      help="run all checks but these (comma list)")
+    ap.add_argument("--revs", nargs="+", metavar="COMMIT",
+                    help="scan only these commits and their history, not the working "
+                         "tree (the pre-push hook passes what it pushes)")
+    ap.add_argument("-q", "--quiet", action="store_true", help="print only what needs attention")
+    out = ap.add_mutually_exclusive_group()
+    out.add_argument("--json", action="store_true", help="print the report as JSON")
+    out.add_argument("--agent", action="store_true",
+                     help="send the report and the commits since the last review to claude")
+    out.add_argument("--mark-reviewed", action="store_true",
+                     help=f"record HEAD as reviewed ({REVIEWED}) and exit")
+    ARGS = args = ap.parse_args()
+    sys.stdout.reconfigure(errors="backslashreplace")
+    args.repo = args.repo.resolve()
+    if args.list:
+        doctorlib.print_list(CHECKS)
+        return
+    if args.mark_reviewed:
+        head = git("rev-parse", "--short", "HEAD").strip()
+        if not git_ok("update-ref", REVIEWED, "HEAD"):
+            ap.exit(ERROR, f"{PROG}: could not set {REVIEWED}\n")
+        print(f"{REVIEWED} -> {head}")
+        return
+    selected = [fn for fn in CHECKS
+                if (not args.only or check_name(fn) in args.only)
+                and not (args.skip and check_name(fn) in args.skip)]
+    if not selected:
+        ap.error("--skip leaves no check to run")
+    try:
+        if args.agent:
+            raise SystemExit(agent(selected, args))
+        worst = report(selected, args)
+    except Exception:
+        traceback.print_exc()
+        raise SystemExit(ERROR) from None
+    raise SystemExit(worst)
+
+
+def report(selected, args):
+    results = [row for fn in selected for row in doctorlib.run_check(fn, args, PROG)]
+    if args.json:
+        json.dump(doctorlib.json_report(results, args.quiet), sys.stdout, indent=2)
+        print()
+    else:
+        doctorlib.print_rows(results, args.quiet)
+    return doctorlib.worst(results)
+
+
+def agent(selected, args):
+    """--agent: report plus the commits since the last review go to claude -p."""
+    args.quiet = False
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        report(selected, args)
+    since = REVIEWED if git_ok("rev-parse", "--verify", "-q", REVIEWED) else "HEAD~20"
+    log = git("log", "-p", "--no-color", "--stat", f"{since}..HEAD")
+    text = f"{buf.getvalue()}\n--- commits {since}..HEAD ---\n{log}"
+    print(f"sent {text.count(chr(10))} lines to claude (read-only tools); "
+          f"after acting on it, run {PROG} --mark-reviewed\n", flush=True)
+    return doctorlib.ask_agent(AGENT_PROMPT.format(repo=args.repo, since=since), text, AGENT_TOOLS)
+
+
+AGENT_PROMPT = """\
+The text after this line is the output of dotfiles-doctor on the public
+dotfiles repo at {repo}, then the commits {since}..HEAD with their diffs.
+
+The repo is public on GitHub and is a showcase of its owner: the real name,
+the GitHub handle, the noreply email, cities and hardware are fine.  These
+must never be public: RSS feeds, radio stations, work-specific commands
+(employer aliases, internal URLs, work tooling) and nicknames or handles on
+other platforms.  The checks above already match exact strings from private
+lists; you look for what a list cannot catch: a new feed or station, a work
+command, an employer or client name, a handle, a path or note that gives
+away the same.  Also flag secrets and anything else that should not be in a
+public repo.
+
+For each finding give the commit, file:line, the category, and a fix that
+goes forward (a new commit, or a move to the private overlay); history is
+rewritten only when a private value is already pushed, so say so when that
+is the case.  Do not quote the private value in your answer; describe it.
+You can read files but not run commands or change anything.  Say which
+claims you checked and which are guesses.  If nothing is wrong, say so in
+one line.
+"""
+
+AGENT_TOOLS = ["--tools", "Read,Glob,Grep"]
+
+
+if __name__ == "__main__":
+    main()

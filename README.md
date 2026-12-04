@@ -25,6 +25,7 @@ packages. The `Makefile` links each one into place.
 Other directories:
 
 - `docs/`: longer notes, like how the Corne RGB alert works.
+- `git-hooks/`: `pre-push` for this repo runs `dotfiles-doctor` on what a push would send (`make git-hooks`).
 - `scripts/`: `build-emacs.sh`, builds Emacs from source.
 - `tests/`: pytest tests for the scripts in `local/.local/bin`.
 
@@ -57,7 +58,8 @@ orderless, consult, embark, corfu, and cape. Python uses eglot with the
 - `claude-token-report`: shows where Claude Code tokens go, from the transcripts.
 - `corne-rgb-alert`: makes the Corne blink over Raw HID (see [docs/corne-rgb-alert.md](docs/corne-rgb-alert.md)).
 - `doctor`: one entry point for the `*-doctor` scripts: `doctor storage` runs `storage-doctor`, `doctor sleep` runs `sleep-doctor`.
-- `doctorlib.py`: code the `*-doctor` scripts share (running tools, the parser, notifications, the claude hand-off).
+- `doctorlib.py`: code the `*-doctor` scripts share (running tools, the parser, check levels and report output, notifications, the claude hand-off).
+- `dotfiles-doctor`: checks this public repo before a push: secrets, feeds, radios and terms from the private overlay, history unrelated to `origin/main`, non-noreply emails, untracked files, README coverage, `settings.org` tangle and syntax. It prints where a private value is, never the value. `--agent` asks claude to review the commits since the last `--mark-reviewed`.
 - `notify-when-done`: runs a command and sends a desktop notification when it ends.
 - `org-agent-apply`: applies the triage proposals ticked in `review-triage.org`.
 - `org-review-triage`: runs Claude headless to propose actions for the REVIEW entries in `tasks.org`.
