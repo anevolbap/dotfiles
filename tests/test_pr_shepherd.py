@@ -295,7 +295,7 @@ class Env:
             f"{p}/pulls/{number}/comments?per_page=100": [
                 dict(person(login, *rest[:1]), id=i, body=text, path="x.py", line=1,
                      in_reply_to_id=rest[1] if len(rest) > 1 else None,
-                     html_url=f"https://github.com/{p}/pull/{number}#discussion_r{i}")
+                     html_url=f"https://github.com/{REPO}/pull/{number}#discussion_r{i}")
                 for i, login, text, *rest in review_comments],
             f"{p}/commits/{sha}/check-runs?per_page=100": {"check_runs": [
                 {"name": n, "status": s, "conclusion": c,
@@ -304,11 +304,13 @@ class Env:
             f"{p}/commits/{sha}/status": {"statuses": [
                 {"context": n, "state": s} for n, s in statuses]},
             f"{p}/pulls/{number}/reviews?per_page=100": [
-                dict(person(u, *rest), state=s, body=f"review by {u}") for u, s, *rest in reviews],
+                dict(person(u, *rest), state=s, body=f"review by {u}",
+                     html_url=f"https://github.com/{REPO}/pull/{number}#pullrequestreview-{i}")
+                for i, (u, s, *rest) in enumerate(reviews)],
             f"{p}/issues/{number}/comments?per_page=100": [
                 dict(person(*(c if isinstance(c, tuple) else (c,))), id=i,
                      body=f"comment {i}",
-                     html_url=f"https://github.com/{p}/pull/{number}#issuecomment-{i}")
+                     html_url=f"https://github.com/{REPO}/pull/{number}#issuecomment-{i}")
                 for i, c in enumerate(comments)],
         })
 
@@ -373,7 +375,9 @@ def test_ci_failure_and_success_trigger_but_pending_does_not(env):
     assert would_run(env.run()) == ["would run /resume-entry reject-duplicate-dates: CI failure"]
     env.set_pr(sha="def", checks=[("test", "completed", "success")],
                statuses=[("pre-commit.ci", "success")])
-    assert would_run(env.run()) == ["would run /resume-entry reject-duplicate-dates: CI success"]
+    out = env.run()
+    assert would_run(out) == []
+    assert "would set :STATUS: of reject-duplicate-dates: CI green again on def" in out
 
 
 def test_codecov_is_ignored(env):
@@ -839,8 +843,11 @@ def test_comment_or_review_from_outside_the_project_only_notifies(env):
     [line] = notifications(env)
     assert line == ("pr-shepherd: reject-duplicate-dates "
                     "2 new comment(s) or review(s) from outside the project")
+    org = env.org.read_text()
+    for login, anchor in (("drive-by", "pullrequestreview-0"), ("stranger", "issuecomment-0")):
+        assert f"- [ ] outside comment by {login}: https://github.com/{REPO}/pull/7#{anchor}" in org
     env.run()
-    assert len(notifications(env)) == 1
+    assert len(notifications(env)) == 1 and env.org.read_text() == org
 
 
 def test_owner_and_collaborator_start_a_run(env):
@@ -998,6 +1005,9 @@ def test_open_decide_line_holds_poll_runs(env):
                     "waiting on your decide line")
     env.run()
     assert len(notifications(env)) == 1 and env.calls() == []
+    # The change was kept: once the line is answered, the next poll runs it.
+    env.org.write_text(env.org.read_text().replace("- [ ] approve: reply", "- [X] posted: reply"))
+    assert "ran reject-duplicate-dates (1 new review (CHANGES_REQUESTED))" in env.run()
 
 
 # Poll loop and tracker
@@ -1080,15 +1090,20 @@ def test_ci_success_after_success_does_not_trigger(env):
     assert would_run(env.run()) == []
 
 
-def test_paused_entry_only_notifies(env):
+def test_paused_entry_keeps_the_change_for_later(env):
     env.env["PR_SHEPHERD_ACT"] = "review,state"
     env.org.write_text(env.org.read_text().replace("** ONGOING [[", "** PAUSED [[", 1))
     env.run()
     env.set_pr(reviews=[("maintainer", "CHANGES_REQUESTED")])
-    assert "notified reject-duplicate-dates (1 new review (CHANGES_REQUESTED)): PAUSED" in env.run()
+    held = "held reject-duplicate-dates (1 new review (CHANGES_REQUESTED)): the entry is PAUSED"
+    assert held in env.run() and held in env.run()
+    assert len(notifications(env)) == 1 and env.calls() == []
+    env.org.write_text(env.org.read_text().replace("** PAUSED [[", "** ONGOING [[", 1))
+    assert "ran reject-duplicate-dates (1 new review (CHANGES_REQUESTED))" in env.run()
+    env.org.write_text(env.org.read_text().replace("** ONGOING [[", "** PAUSED [[", 1))
     env.set_pr(reviews=[("maintainer", "CHANGES_REQUESTED")], state="closed", merged=True)
     assert "run /pr-cleanup reject-duplicate-dates" in env.run()
-    assert env.calls() == []
+    assert len(env.calls()) == 1
 
 
 def test_daily_cost_cap_holds_runs_and_warns_once(env):
@@ -1470,3 +1485,34 @@ def test_runs_get_a_trusted_input_file(env):
     assert "tests (3.12)" in text and "lint" not in text
     assert "log line 249" in text and "log line 50\n" in text and "log line 49\n" not in text
     assert f"{env.drafts()}/input.md" in call["args"][-1]
+
+
+# CI
+
+
+def test_ci_runs_are_capped_per_day(env):
+    env.env["PR_SHEPHERD_ACT"] = "ci"
+    env.run()
+    for _ in range(3):
+        env.set_pr(checks=[("test", "in_progress", None)])
+        env.run()
+        env.set_pr(checks=[("test", "completed", "failure")])
+        env.run()
+    assert len(env.calls()) == 2
+    org = env.org.read_text()
+    assert "- [ ] decide: CI failed again on abc after 2 CI runs today" in org
+    assert any(x.startswith("-u critical") and "CI runs today" in x for x in notifications(env))
+    env.run()
+    assert len(env.calls()) == 2 and env.org.read_text() == org
+
+
+def test_ci_success_after_failure_only_sets_the_status(env):
+    env.env["PR_SHEPHERD_ACT"] = "ci"
+    env.run()
+    env.set_pr(checks=[("test", "completed", "failure")])
+    env.run()
+    env.set_pr(sha="def", checks=[("test", "completed", "success")])
+    out = env.run()
+    assert len(env.calls()) == 1
+    assert ":STATUS: CI green again on def" in env.org.read_text()
+    assert "status reject-duplicate-dates: CI green again on def" in out

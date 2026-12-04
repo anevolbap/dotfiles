@@ -20,7 +20,11 @@ comment, outside. CI going to pending is stored but not reported; CI success
 counts only when the last CI result before it (pending left out) was a
 failure. Codecov checks are ignored,
 since they report failure before the run ends. A review or comment from
-outside the project only sends a notification and never starts a run. The
+outside the project sends a notification and never starts a run; with
+PR_SHEPHERD_ACT set, each new one also becomes an open box in the entry,
+`- [ ] outside comment by <login>: <url>` (never its text). CI success after
+a failure never starts a run either: with "ci" in ACT, on my PR, it only
+sets :STATUS: CI green again on <sha7> [<date>]. The
 first time a PR is seen only records it; so are review and comment counts in
 a seen.json written before outside counts existed. A PR that cannot be
 fetched is reported and keeps its last state. A PR already seen as merged is
@@ -49,10 +53,17 @@ at a time. Any other change only prints
 
 Only my own PRs get runs. An entry whose PR someone else authored only
 notifies, like an entry without :BRANCH:, even when it has one; the merge
-update above still runs for it. A PAUSED entry only notifies. While the entry
-has an open `- [ ] decide:` or `approve:` line, a change does not start a run
-either: it sends "waiting on your decide line" with the trigger, and is
-recorded as seen.
+update above still runs for it. A change on a PAUSED entry, or (when its kind
+is in ACT) on an entry with an open `- [ ] decide:` or `approve:` line, is
+held: kept unseen, with one notification per reason ("the entry is PAUSED",
+"waiting on your decide line"), so it runs on the first poll after the entry
+resumes or the line is answered.
+
+CI failures alone start at most 2 runs a day per PR (CI_RUNS). The next one
+adds `- [ ] decide: CI failed again on <sha7> after 2 CI runs today: start
+another run? (recommended: no, I read the logs myself)` with a critical
+notification, and is recorded as seen. A change with another kind besides
+ci still runs, and counts.
 
 Only runs that start claude use one of the 3 slots. A change that finds the
 slots used, or today's cost at PR_SHEPHERD_DAILY_USD (default 10; one
@@ -225,6 +236,7 @@ KEEP_DAYS = os.environ.get("WT_GC_MERGED_DAYS", "7")  # wt-gc keeps a merged wor
 BUDGET = "5"
 TIMEOUT = int(os.environ.get("PR_SHEPHERD_TIMEOUT", 45 * 60))
 TRIES = 2  # failed runs for one change before it is recorded as seen
+CI_RUNS = 2  # runs a day for CI failures alone, per PR; then a decide: line
 HOOKS_MISSING = "guard hooks missing"
 MANIFEST_KEYS = {"push", "replies", "comments", "body", "rerequest", "ready"}
 MAX_TEXT = 60000  # bytes of one text to post
@@ -386,13 +398,18 @@ def pull(repo, number):
 
 
 def people(path, me, field):
-    """`field` of the reviews or comments at `path` by people other than me,
-    bots left out: (by the project's own people, by anyone else)."""
+    """The reviews or comments at `path` by people other than me, bots left
+    out: (`field` of each by the project's own people, [login, url, date]
+    of each by anyone else)."""
     trusted, outside = [], []
-    for row in gh(path, f".[] | [.user.login, .user.type, .author_association, {field}] | @tsv"):
-        login, kind, association, value = row.split("\t")
+    for row in gh(path, f".[] | [.user.login, .user.type, .author_association, {field},"
+                        ' .html_url // "", .submitted_at // .created_at // ""] | @tsv'):
+        login, kind, association, value, url, at = row.split("\t")
         if login != me and kind != "Bot" and not login.endswith("[bot]"):
-            (trusted if association in TRUSTED else outside).append(value)
+            if association in TRUSTED:
+                trusted.append(value)
+            else:
+                outside.append([login, url, at])
     return trusted, outside
 
 
@@ -409,6 +426,7 @@ def fetch(repo, number, me):
         last_review=reviews[-1] if reviews else "",
         comments=len(comments),
         outside=len(outside_reviews) + len(outside_comments),
+        outside_items=sorted(outside_reviews + outside_comments, key=lambda x: x[2]),
     )
 
 
@@ -1316,7 +1334,7 @@ def main(argv):
         results = list(pool.map(attempt, todo))
     n_changed = n_errors = n_runs = 0
 
-    def try_run(entry, old, new, trigger):
+    def try_run(entry, old, new, trigger, kinds):
         """Start a run for the change; returns what to store for the PR: the
         new state once the change is handled, else the old one."""
         nonlocal n_runs
@@ -1326,6 +1344,16 @@ def main(argv):
         if held:
             print(f"skip {slug} ({trigger}): {held}, the next poll tries again")
             return keep(old, new)
+        day = datetime.date.today().isoformat()
+        ci_runs = new["ci_runs"][1] if new["ci_runs"][0] == day else 0
+        if kinds == {"ci"} and ci_runs >= CI_RUNS:
+            question = (f"CI failed again on {new['sha'][:7]} after {CI_RUNS} CI runs today: "
+                        "start another run?")
+            failed = track(slug, "decide", question, "--recommended", "no, I read the logs myself")
+            notify(f"pr-shepherd: {slug}", f"{question} A decide: line asks you."
+                   + (f" (track-entry failed: {failed})" if failed else ""), urgent=True)
+            print(f"held {slug} ({trigger}): {CI_RUNS} CI runs today, decide: line added")
+            return new
         status, msg = run_entry(entry, trigger, pr=new, me=me)
         if status == "skipped":
             print(f"skipped {slug} ({trigger}): {msg}")
@@ -1334,10 +1362,12 @@ def main(argv):
             return keep(old, new, skipped=msg)
         n_runs += 1
         print(f"{'ran' if status == 'ok' else 'run failed'} {slug} ({trigger}): {msg}")
+        if "ci" in kinds:
+            new["ci_runs"] = [day, ci_runs + 1]
         last, tries = old.get("tries") or ["", 0]
         tries = tries + 1 if last == trigger else 1
         if status == "failed" and tries < TRIES:
-            return keep(old, new, tries=[trigger, tries], skipped=None)
+            return keep(old, new, tries=[trigger, tries], skipped=None, ci_runs=new["ci_runs"])
         if status == "failed":
             notify(f"pr-shepherd: {slug}", f"gave up after {TRIES} tries: {trigger}",
                    urgent=True)
@@ -1353,14 +1383,34 @@ def main(argv):
         old = seen.get(key)
         new["last_ci"] = (old.get("last_ci", old["ci"]) if old is not None
                           and new["ci"] == "pending" else new["ci"])
+        new["ci_runs"] = (old or {}).get("ci_runs", ["", 0])
         found = changes(old, new) if old is not None else []
         outside = [text for kind, text in found if kind == "outside"]
-        found = [(kind, text) for kind, text in found if kind != "outside"]
+        green = [x for x in found if x == ("ci", "CI success") and new["state"] == "open"]
+        found = [(kind, text) for kind, text in found if kind != "outside" and (kind, text)
+                 not in green]
         if outside:
-            # Not the project's own people: tell me, never run.
+            # Not the project's own people: tell me, never run. With ACT set,
+            # each new one is an open box in the entry (login and link only).
             notify(f"pr-shepherd: {slug}", ", ".join(outside))
             print(f"notified {slug} ({', '.join(outside)}): never starts a run")
+            if ACT:
+                for login, url, _ in new["outside_items"][old["outside"] - new["outside"]:]:
+                    failed = track(slug, "pending", f"outside comment by {login}: {url}")
+                    if failed:
+                        print(f"pr-shepherd: {slug}: track-entry pending failed: {failed}")
             n_changed += not found
+        if green:
+            # CI passed after a failure: only the status, never a run.
+            n_changed += not found and not outside
+            text = f"CI green again on {new['sha'][:7]}"
+            if "ci" in ACT and entry["branch"] and new["author"] == me:
+                failed = track(slug, "status", f"{text} [{datetime.date.today().isoformat()}]")
+                print(f"status {slug}: {text}" + (f" (track-entry failed: {failed})"
+                                                  if failed else ""))
+                notify(f"pr-shepherd: {slug}", text)
+            else:
+                print(f"would set :STATUS: of {slug}: {text}")
         if new["state"] == "merged" and merge_due(entry, old):
             n_changed += bool(found)
             status, msg = merge_update(entry)
@@ -1386,19 +1436,24 @@ def main(argv):
                 command = "pr-cleanup" if entry["branch"] else "resume-entry"
                 notify(f"pr-shepherd: {slug}", f"{trigger}, run /{command} {slug}")
                 print(f"notified {slug} ({trigger}): run /{command} {slug}")
-            elif not entry["branch"] or new["author"] != me or entry["paused"]:
-                # A PR I review, someone else's PR, or a PAUSED entry: tell me, never run.
+            elif not entry["branch"] or new["author"] != me:
+                # A PR I review or someone else's PR: tell me, never run.
                 notify(f"pr-shepherd: {slug}", trigger)
                 why = ("no :BRANCH:, review entry" if not entry["branch"]
-                       else f"PR by {new['author']}, not mine" if new["author"] != me
-                       else "PAUSED")
+                       else f"PR by {new['author']}, not mine")
                 print(f"notified {slug} ({trigger}): {why}")
-            elif ACT & {kind for kind, _ in found} and entry["open_items"]:
-                # Nothing is pushed or posted while a decide: line is open.
-                notify(f"pr-shepherd: {slug}", f"{trigger}, waiting on your decide line")
-                print(f"notified {slug} ({trigger}): waiting on your decide line")
+            elif entry["paused"] or ACT & {kind for kind, _ in found} and entry["open_items"]:
+                # Kept unseen, so it runs once the entry resumes or the line is
+                # answered; told once per reason.
+                reason = ("the entry is PAUSED" if entry["paused"]
+                          else "waiting on your decide line")
+                print(f"held {slug} ({trigger}): {reason}")
+                if old.get("skipped") != reason:
+                    notify(f"pr-shepherd: {slug}", f"{trigger}, {reason}")
+                seen[key] = keep(old, new, skipped=reason)
+                continue
             elif ACT & {kind for kind, _ in found}:
-                seen[key] = try_run(entry, old, new, trigger)
+                seen[key] = try_run(entry, old, new, trigger, ACT & {kind for kind, _ in found})
                 continue
             else:
                 print(f"would run /resume-entry {slug}: {trigger}")
