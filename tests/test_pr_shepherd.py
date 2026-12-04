@@ -248,6 +248,13 @@ class Env:
                          "> \"$PR_SHEPHERD_DRAFTS/publish.json\"")
         self.env["FAKE_CLAUDE_SCRIPT"] = " && ".join(steps + ([extra] if extra else []))
 
+    def track(self, *args):
+        """track-entry as Pablo or the poller runs it."""
+        r = subprocess.run(["python3", str(SCRIPT.parent / "track-entry"), *args], env=self.env,
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        return r.stdout
+
     def add_entry(self, number, slug, keyword="ONGOING", worktree=True):
         """Another entry, for PR `number`, with branch feat/<slug> checked out."""
         self.org.write_text(self.org.read_text() + ENTRY.format(
@@ -577,16 +584,24 @@ def test_decisions_without_ticks_do_nothing(env):
 
 def test_ticked_decision_starts_a_run(env):
     tick(env, "- [X] decide: rename x (recommended: keep)",
+         "- [X] decide: drop y? (recommended: no) (chose: yes, drop it)",
          "- [ ] decide: reply text (recommended: short)")
     out = env.run("--decisions")
     assert "decided reject-duplicate-dates: fixed 2 points" in out
     [call] = env.calls()
     assert call["cwd"] == str(env.worktree)
     prompt = call["args"][-1]
-    assert "- [X] decide: rename x (recommended: keep)" in prompt
-    assert "reply text" not in prompt
+    assert "Trigger: Pablo decided: rename x: keep; drop y?: yes, drop it" in prompt
+    assert "resume-entry.md" in prompt and "reply text" not in prompt
     assert "Critical decisions are for Pablo" in prompt
     assert str(env.drafts()) in call["args"]
+    # The poller marks the lines itself, after the run.
+    org = env.org.read_text()
+    today = date.today().isoformat()
+    assert f"- [X] decided [{today}]: rename x: keep" in org
+    assert f"- [X] decided [{today}]: drop y?: yes, drop it" in org
+    assert "- [ ] decide: reply text (recommended: short)" in org
+    assert "- [X] decided" not in call["org"]
 
 
 def test_same_ticks_run_once(env):
@@ -616,12 +631,49 @@ def test_poll_prompt_is_unchanged_by_ticks(env):
     assert "Trigger: manual run" in env.calls()[0]["args"][-1]
 
 
-def test_ticked_approve_line_starts_a_run(env):
+def test_an_approve_line_without_a_hash_is_not_posted(env):
     tick(env, "- [X] approve: reply to the review (draft in /tmp/x.md, post from a session)")
     env.run("--decisions")
-    prompt = env.calls()[0]["args"][-1]
-    assert "- [X] approve: reply to the review" in prompt
-    assert "A ticked `approve:` line means: post that draft" in prompt
+    env.run("--decisions")
+    assert env.calls() == [] and env.writes() == []
+    [line] = notifications(env)
+    assert line.startswith("-u critical") and "no draft hash" in line
+
+
+def approve(env, name, text, what="comment on the PR"):
+    """Write the draft, add its approve: line with track-entry, tick it."""
+    env.drafts().mkdir(parents=True, exist_ok=True)
+    (env.drafts() / name).write_text(text)
+    env.track("reject-duplicate-dates", "approve", name, what)
+    env.org.write_text(env.org.read_text().replace("- [ ] approve:", "- [X] approve:"))
+
+
+def test_ticked_approve_line_posts_its_draft_without_a_run(env):
+    approve(env, "comment.md", "Thanks for the review.")
+    out = env.run("--decisions")
+    assert env.calls() == []
+    [w] = env.writes()
+    assert (w["path"], w["fields"]) == (f"repos/{REPO}/issues/7/comments",
+                                        [["body", "Thanks for the review."]])
+    today = date.today().isoformat()
+    assert (f"- [X] posted [{today}]: comment on the PR, comment https://github.com/repos/"
+            f"{REPO}/issues/7/comments#new") in env.org.read_text()
+    assert "posted reject-duplicate-dates" in out
+    env.run("--decisions")
+    assert len(env.writes()) == 1
+
+
+def test_a_draft_changed_after_its_approve_line_is_not_posted(env):
+    approve(env, "comment.md", "Thanks for the review.")
+    (env.drafts() / "comment.md").write_text("Something else.")
+    env.run("--decisions")
+    assert env.writes() == []
+    org = env.org.read_text()
+    assert "the draft changed after the approve: line" in org
+    [new] = [x for x in org.splitlines() if x.startswith("- [ ] approve: comment on the PR")]
+    import hashlib
+    assert hashlib.sha256(b"Something else.").hexdigest()[:12] in new
+    assert any(x.startswith("-u critical") and "changed" in x for x in notifications(env))
 
 
 def notifications(env):
@@ -805,22 +857,10 @@ def test_decisions_skip_a_pr_by_someone_else(env):
     assert env.calls() == []
 
 
-def test_run_on_a_branch_in_upstream_is_told_not_to_push(env):
-    env.env["PR_SHEPHERD_ACT"] = "comment"
+def test_runs_on_a_branch_in_upstream_get_the_same_prompt(env):
     env.set_pr(head_owner="example-org")
-    env.run()
-    env.set_pr(head_owner="example-org", comments=["maintainer"])
-    env.run()
     env.run("--run-one", "reject-duplicate-dates")
-    tick(env, "- [X] decide: rename x (recommended: keep)")
-    env.run("--decisions")
-    assert len(env.calls()) == 3
-    for call in env.calls():
-        assert "so you cannot push it" in call["args"][-1]
-        assert "NEXT: to the exact push command" in call["args"][-1]
-    env.set_pr()
-    env.run("--run-one", "reject-duplicate-dates")
-    assert "cannot push" not in env.calls()[-1]["args"][-1]
+    assert "cannot push" not in env.calls()[0]["args"][-1]
 
 
 # Containment
@@ -891,9 +931,9 @@ def test_prompts_update_the_tracker_only_through_track_entry(env):
     run, decide, merge = prompts
     for prompt in (run, decide):
         assert "`track-entry reject-duplicate-dates decide '<question>' --recommended" in prompt
+        assert "`track-entry reject-duplicate-dates approve <file> '<what>'`" in prompt
         assert "`track-entry reject-duplicate-dates done '<what you did" in prompt
-    assert "`track-entry reject-duplicate-dates decided '<part of the line>'" in decide
-    assert "`track-entry reject-duplicate-dates posted '<part of the line>'" in decide
+        assert "`decided`" not in prompt and "`posted`" not in prompt
     assert "track skill" not in merge
 
 
@@ -1336,14 +1376,25 @@ def test_failed_gate_publishes_nothing(env):
     assert any(x.startswith("-u critical") and "pr-gate failed" in x for x in notifications(env))
 
 
-def test_publisher_never_pushes_to_a_branch_outside_my_repositories(env):
+def test_publisher_asks_before_pushing_to_a_branch_outside_my_repositories(env):
     ready_to_publish(env, head_owner="example-org")
     env.fake_run(MANIFEST, TEXTS)
     env.run("--run-one", "reject-duplicate-dates")
     assert env.writes() == []
-    assert git("--git-dir", str(env.github("example-org")), "branch", "--list",
-               "feat/dup-dates") == ""
+    upstream = env.github("example-org")
+    assert git("--git-dir", str(upstream), "branch", "--list", "feat/dup-dates") == ""
     assert any(x.startswith("-u critical") and "example-org" in x for x in notifications(env))
+    head = git("-C", str(env.worktree), "rev-parse", "HEAD")
+    [line] = [x for x in env.org.read_text().splitlines() if "- [ ] approve:" in x]
+    assert f"push {head[:7]} to example-org/widget-kit feat/dup-dates" in line
+    assert f"push-{head[:7]}.json" in line
+    # Ticked, it pushes the pinned commit and posts what the run listed.
+    env.org.write_text(env.org.read_text().replace("- [ ] approve:", "- [X] approve:"))
+    env.run("--decisions")
+    assert git("--git-dir", str(upstream), "rev-parse", "refs/heads/feat/dup-dates") == head
+    assert [w.get("path") for w in env.writes()][:2] == [
+        f"repos/{REPO}/pulls/7/comments/99/replies", f"repos/{REPO}/issues/7/comments"]
+    assert f"- [X] posted [{date.today().isoformat()}]: push {head[:7]}" in env.org.read_text()
 
 
 def test_a_symlinked_queue_or_gate_log_is_not_followed(env):

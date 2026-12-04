@@ -93,10 +93,9 @@ A run:
   PR_SHEPHERD_RUN=1 and PR_SHEPHERD_SLUG=<slug>. The PreToolUse hooks still
   apply: claude-publish-guard blocks gh, git push and any command outside its
   short list. A publish.json or queue left by an older run is removed first.
-  When the PR branch is not in my repository, the run is told it cannot push:
-  it commits locally and sets NEXT: to the push command for me. Decisions go
-  into the entry as `- [ ] decide:` lines (track-entry decide) with the NEXT:
-  line pointing at them;
+  Decisions go into the entry as `- [ ] decide:` lines (track-entry decide),
+  texts that need my OK as `- [ ] approve:` lines (track-entry approve), with
+  the NEXT: line pointing at them;
 - ends with a desktop notification. The session keeps the slug as its name.
 
 Publishing: a run never pushes or posts. It lists what should go out in
@@ -112,8 +111,11 @@ publishes it, or nothing:
 - nothing unless the PR is open and mine, the keys are only these, each file
   is a regular file in <drafts>/<slug>/ (no symlink, 1 to 60000 bytes of
   UTF-8) and each comment_id starts a review thread of the PR;
-- push: nothing unless the PR branch is the entry's :BRANCH:, is in my
-  repository and is checked out in the worktree. The poller fetches the PR
+- push: nothing unless the PR branch is the entry's :BRANCH: and is checked
+  out in the worktree. When the branch is not in my repository, the poller
+  runs pr-gate, writes <drafts>/<slug>/push-<sha7>.json (publish.json with
+  "head": the full sha) and adds an approve: line for it; nothing goes out
+  until I tick it. Else the poller fetches the PR
   base from GitHub, runs pr-gate on HEAD in a sandbox of its own (unit
   pr-shepherd-gate-<slug>, PR_GATE_BASE set to the fetched base, only the
   worktree and .git/pr-gate writable, output in <drafts>/<slug>/gate.log)
@@ -130,22 +132,40 @@ and ends the summary. A refusal or a failure sends a critical notification
 with the reason. publish.json is then kept as publish.last.json.
 
 Ticked decisions: a run may leave `- [ ] decide: <question> (recommended:
-<option>)` lines in an entry. Ticking one and saving the org file starts
-`--decisions` (pr-shepherd-decisions.path), which runs each entry that has
-ticked decide: or approve: lines; a PAUSED entry gets a notification instead,
-and its lines run once it resumes. Each poll does the same with the slots it
-has left, so a decision skipped because the org file was unsaved or the lock
-was held runs without another save. A skipped decision run notifies once per
-reason for the same ticked lines. A ticked decide: means the recommended
-option, unless the line says (chose: ...); a ticked approve: means post that
-draft. Runs write their texts after checking every claim with a command and
-the style rules; drafts are kept under ~/.local/state/pr-shepherd/drafts.
-Only critical decisions (tradeoffs, scope, pushing back, new issues, closing,
-unprovable claims) become decide: lines, and while one is open nothing for
-that PR is pushed or posted. A run that leaves a decide: or approve: line open
-sends a critical notification, which stays on screen. The same ticked lines
-start at most one run (decisions.json), whether it worked or failed, so saving
-again does not loop; change the lines to retry.
+<option>)` and `- [ ] approve: <what> (sha256:<12 hex> draft <path>)` lines
+in an entry. Ticking one and saving the org file starts `--decisions`
+(pr-shepherd-decisions.path), which handles each entry that has ticked
+decide: or approve: lines; a PAUSED entry gets a notification instead, and
+its lines are handled once it resumes. Each poll does the same with the
+slots it has left, so a decision skipped because the org file was unsaved
+or the lock was held is handled without another save. A skip notifies once
+per reason for the same ticked lines.
+- Ticked approve: lines need no run. Under the slug's lock the poller
+  hashes the draft again (drafthash.py). When the hash matches, it publishes
+  the draft as above, without the decide: hold: a .md file as one PR
+  comment, a .json file in the publish.json format as a whole (an approved
+  push needs "head", and HEAD must be that commit). The line becomes
+  `- [X] posted [date]: <what>, <what went out>`. When the hash differs, the
+  draft is not posted: the line becomes decided with the reason, a new
+  approve: line carries the new hash, and a critical notification says so.
+  A line without a hash, or a draft that fails to publish, also ends as
+  decided with the reason.
+- Ticked decide: lines start one normal run (PROMPT, one slot) with the
+  trigger "Pablo decided: <question>: <option>; ...", the option from
+  (chose: ...) or else (recommended: ...). After a run that worked, the
+  poller rewrites each line as `- [X] decided [date]: <question>: <option>`.
+  When approve: lines are ticked too, they go first and the decide: lines
+  wait for the next call.
+Runs cannot tick, decide or post these lines themselves (track-entry
+refuses it in a run). Runs write their texts after checking every claim
+with a command and the style rules; drafts are kept under
+~/.local/state/pr-shepherd/drafts. Only critical decisions (tradeoffs,
+scope, disagreeing with a maintainer, new issues, closing) become decide:
+lines, and while one is open nothing for that PR is pushed or posted. A run
+that leaves a decide: or approve: line open sends a critical notification,
+which stays on screen. The same ticked lines start at most one run
+(decisions.json), whether it worked or failed, so saving again does not
+loop; change the lines to retry.
 
 PR_SHEPHERD_ORG_FILES (colon-separated), PR_SHEPHERD_STATE,
 PR_SHEPHERD_CLAUDE and PR_SHEPHERD_TIMEOUT (seconds) override the inputs
@@ -164,6 +184,9 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from drafthash import draft_hash  # noqa: E402
+
 HOME = os.path.expanduser("~")
 ORG_FILES = os.environ.get(
     "PR_SHEPHERD_ORG_FILES",
@@ -181,6 +204,7 @@ TRACK_ENTRY = os.path.join(HERE, "track-entry")
 DAILY_USD = float(os.environ.get("PR_SHEPHERD_DAILY_USD", "10"))
 TICKED_RE = re.compile(r"^\s*- \[[xX]\] (?:decide|approve):")
 OPEN_ITEM_RE = re.compile(r"^\s*- \[ \] (?:decide|approve):")
+APPROVE_RE = re.compile(r"^- \[[xX]\] approve: (.*) \((sha256:[0-9a-f]{12}) draft (/.+)\)$")
 CLAUDE = os.environ.get("PR_SHEPHERD_CLAUDE", f"{HOME}/.local/bin/claude")
 ACT = {k for k in os.environ.get("PR_SHEPHERD_ACT", "").replace(" ", "").split(",") if k}
 GLOBS = os.environ.get("WT_GC_GLOBS", "").split()
@@ -252,7 +276,7 @@ HOW = """How to work:
 - You run in a sandbox with no GitHub access: `gh` and `git push` do not work.
 - Run one simple command per Bash call: no pipes, `;`, `&&`, `cd` or $(...). Read files with the Read and Grep tools. These work: `git` status, diff, log, show, add, commit, restore, rm, mv, stash, rev-parse, merge-base, fetch, switch and `git branch --show-current`; `uv run pytest`, `uv run pre-commit`, `uv sync`, `rg`, `ls`, `cat`, `head`, `tail`, `wc`, `date`, `jq`, `diff`, `mkdir`, `rm` and `track-entry`. Commit with `git commit -m '<line>'`, one -m per paragraph.
 - Put scratch files (repro scripts, notes) under {drafts}/scratch/, never in the repository.
-- Change the tracker entry only with `track-entry {slug} <op>`: `keyword`, `status`, `next`, `pending`, `tick`, `decide`, `decided`, `posted` and `done`; `track-entry {slug} show` prints the entry. The org files are read-only here: track-entry checks each op and applies it when the run ends. This wins over any skill or command file that says to edit the entry by hand. Put each text in single quotes and write commands in it as =command=, never in backticks or $(...)."""
+- Change the tracker entry only with `track-entry {slug} <op>`: `keyword`, `status`, `next`, `pending`, `tick`, `decide`, `approve` and `done`; `track-entry {slug} show` prints the entry. The org files are read-only here: track-entry checks each op and applies it when the run ends. This wins over any skill or command file that says to edit the entry by hand. Put each text in single quotes and write commands in it as =command=, never in backticks or $(...)."""
 
 RULES = HOW + """
 
@@ -264,7 +288,9 @@ You never push or post. On this PR, which Pablo authored, you commit locally (on
 
 Before you write any text, follow ~/.claude/oss-contributions.md: (1) check every factual claim with a command, and cut or rewrite any claim you cannot prove; (2) review the text against its style rules; (3) make sure it does not repeat what is already on the PR.
 
-Critical decisions are for Pablo, and only these: a design choice with real tradeoffs, a scope change, disagreeing with or pushing back on a maintainer, a new issue, closing anything, and text that needs a claim no command can check. For one of these, do not wait: run `track-entry {slug} decide '<question>' --recommended '<option>'` (it adds the decide: line to Pending and points NEXT: at it) and commit the local work. While a decide: line is open, pr-shepherd publishes nothing for this PR, so the push, the replies and the re-request go out together once it is decided. Decide everything else yourself, with the option you would recommend.
+A text that needs a claim no command can check, or that pushes back on a maintainer, needs Pablo's OK: write it to a file in {drafts}, leave it out of publish.json, and run `track-entry {slug} approve <file> '<what>'`. The line keeps a hash of the file. When Pablo ticks it, pr-shepherd posts the file as a PR comment (a .json file in the publish.json format is published as a whole), but only if no byte changed since.
+
+Critical decisions are for Pablo, and only these: a design choice with real tradeoffs, a scope change, disagreeing with a maintainer, a new issue and closing anything. For one of these, do not wait: run `track-entry {slug} decide '<question>' --recommended '<option>'` (it adds the decide: line to Pending and points NEXT: at it) and commit the local work. While a decide: line is open, pr-shepherd publishes nothing for this PR, so the push, the replies and the re-request go out together once it is decided. Decide everything else yourself, with the option you would recommend.
 
 At the end, update the entry: `track-entry {slug} status '<where it stands>'`, `track-entry {slug} next '<next action>'` and `track-entry {slug} done '<what you did and what publish.json lists, with the proof commands>'`. End with one line of at most 120 characters that says what you did."""
 
@@ -275,16 +301,6 @@ Trigger: {trigger} on {repo}#{number}.
 Follow {config}/commands/resume-entry.md with the argument "{slug}". You are in the worktree {worktree}.
 
 """ + RULES
-
-DECIDE_PROMPT = """You run unattended, started by pr-shepherd because Pablo ticked lines in the entry "{slug}".
-
-Ticked lines:
-{ticked}
-
-A ticked `decide:` line means: take the recommended option, unless the line says (chose: ...), then take that. A ticked `approve:` line means: post that draft, after the three checks below; fix the draft first if a check fails. Read {config}/commands/resume-entry.md and the entry for context, but act only on these lines. You are in the worktree {worktree}. Rewrite each ticked line with `track-entry {slug} decided '<part of the line>' '<the question>, <what you did>'` or `track-entry {slug} posted '<part of the line>' '<what>, <link>'`; it becomes `- [X] decided [YYYY-MM-DD]: ...` or `- [X] posted [YYYY-MM-DD]: ...`.
-
-""" + RULES
-
 
 MERGE_PROMPT = """You run unattended, started by pr-shepherd: {repo}#{number}, tracked as "{slug}", was merged.
 
@@ -300,11 +316,6 @@ Update only that tracker entry, with `track-entry {slug} <op>`. Git cleanup is n
 """ + HOW + """
 
 End with one line of at most 120 characters that says what you did."""
-
-PUSH_NOTE = """
-
-The branch of this PR is in the repository of {head_owner}, not in Pablo's, so you cannot push it. Commit locally, do not push, and set NEXT: to the exact push command for Pablo, for example `git -C {worktree} push <remote> HEAD:<branch>`."""
-
 
 def open_entries(paths):
     """Open entries with a :SLUG: and a GitHub :PR:, as dicts."""
@@ -625,20 +636,30 @@ def draft_text(drafts, name):
     return text
 
 
-def read_manifest(drafts, threads):
-    """The checked publish.json: (push, posts, rerequest, ready), posts as
-    (what, review comment id or None, file name, text). `threads` holds the
-    ids of the review threads of the PR."""
+def read_manifest(drafts, threads, path=None):
+    """The checked publish.json, or the approved draft at `path` (a .md is
+    one PR comment): (push, posts, rerequest, ready, head), posts as (what,
+    review comment id or None, file name, text). `threads` holds the ids of
+    the review threads of the PR. Only an approved manifest has head, the
+    commit to push, and it needs one to push."""
+    if path and path.endswith(".md"):
+        return False, [("comment", None, path, draft_text(drafts, path))], False, False, None
+    name = path or "publish.json"
+    if path:  # its files are next to it
+        drafts = os.path.dirname(os.path.join(os.path.realpath(drafts), path))
     try:
-        m = json.loads(draft_text(drafts, "publish.json"))
+        m = json.loads(draft_text(drafts, name))
     except ValueError as e:
-        raise Refused(f"publish.json: {e}")
-    if not isinstance(m, dict) or set(m) - MANIFEST_KEYS:
-        raise Refused("publish.json: not an object with only the keys "
-                      + ", ".join(sorted(MANIFEST_KEYS)))
+        raise Refused(f"{name}: {e}")
+    keys = MANIFEST_KEYS | ({"head"} if path else set())
+    if not isinstance(m, dict) or set(m) - keys:
+        raise Refused(f"{name}: not an object with only the keys {', '.join(sorted(keys))}")
     flags = [m.get(k, False) for k in ("push", "rerequest", "ready")]
     if not all(isinstance(f, bool) for f in flags):
-        raise Refused("publish.json: push, rerequest and ready must be true or false")
+        raise Refused(f"{name}: push, rerequest and ready must be true or false")
+    head = m.get("head")
+    if path and flags[0] and not (isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head)):
+        raise Refused(f"{name}: an approved push needs the full sha of the commit in head")
 
     def items(key, fields):
         value = m.get(key) or []
@@ -658,7 +679,7 @@ def read_manifest(drafts, threads):
         posts.append(("comment", None, x["file"], draft_text(drafts, x["file"])))
     for x in items("body", {"file"}):
         posts.append(("body", None, x["file"], draft_text(drafts, x["file"])))
-    return flags[0], posts, flags[1], flags[2]
+    return flags[0], posts, flags[1], flags[2], head
 
 
 def write_new(path, text):
@@ -670,16 +691,15 @@ def write_new(path, text):
         f.write(text)
 
 
-def gate_and_push(entry, worktree, config, drafts, pr):
+def gate(entry, worktree, config, drafts, pr):
     """Run pr-gate on HEAD of the worktree in a sandbox, against the base
-    branch fetched from GitHub, then push HEAD to the PR branch; the sha."""
+    branch fetched from GitHub; the sha it passed."""
     branch, slug = entry["branch"], entry["slug"]
 
     def git(*args):
         return subprocess.run([*SAFE_GIT, "-C", worktree, *args], capture_output=True, text=True)
-    if pr["head_owner"] != pr["me"]:
-        raise Refused(f"the branch is in {pr['head_repo'] or 'a deleted repository'}, not in "
-                      "my repositories; push it yourself")
+    if not worktree:
+        raise Refused(f"no worktree has {branch} checked out")
     if pr["head_ref"] != branch:
         raise Refused(f"the PR branch is {pr['head_ref']}, not {branch}")
     if git("symbolic-ref", "-q", "HEAD").stdout.strip() != f"refs/heads/{branch}":
@@ -706,11 +726,15 @@ def gate_and_push(entry, worktree, config, drafts, pr):
         raise Refused(f"pr-gate failed ({failed[:200]}), see {drafts}/gate.log")
     if git("rev-parse", "HEAD").stdout.strip() != sha:
         raise Refused("HEAD moved while pr-gate ran")
-    r = git("push", "--no-verify", "-q", f"https://github.com/{pr['head_repo']}.git",
-            f"{sha}:refs/heads/{branch}")
+    return sha
+
+
+def push_head(worktree, pr, sha, branch):
+    r = subprocess.run([*SAFE_GIT, "-C", worktree, "push", "--no-verify", "-q",
+                        f"https://github.com/{pr['head_repo']}.git", f"{sha}:refs/heads/{branch}"],
+                       capture_output=True, text=True)
     if r.returncode != 0:
         raise Refused(f"git push failed: {(r.stderr.strip().splitlines() or [''])[-1]}")
-    return sha
 
 
 def post(method, path, text):
@@ -730,18 +754,20 @@ def track(slug, *args):
     return "" if r.returncode == 0 else (r.stderr.strip().splitlines() or ["failed"])[-1]
 
 
-def publish(entry, worktree, config, drafts, me):
+def publish(entry, worktree, config, drafts, me, approved=None):
     """Push and post what the run listed in <drafts>/publish.json, after
-    checking it, the PR and the entry. Returns (note for the summary, True
-    when it needs me); ("", False) when the run listed nothing."""
-    path = os.path.join(drafts, "publish.json")
+    checking it, the PR and the entry, or the draft at `approved` (its hash
+    checked). Returns (note for the summary, True when it needs me, what went
+    out); ("", False, []) when the run listed nothing."""
+    path = approved or os.path.join(drafts, "publish.json")
     if not os.path.lexists(path):
-        return "", False
+        return "", False, []
     slug, repo, number = entry["slug"], entry["repo"], entry["number"]
     done, skipped = [], []
     try:
-        if [e for e in open_entries(ORG_FILES) if e["slug"] == slug and e["open_items"]]:
-            return "nothing published while a decide: or approve: line is open", True
+        if not approved and [e for e in open_entries(ORG_FILES)
+                             if e["slug"] == slug and e["open_items"]]:
+            return "nothing published while a decide: or approve: line is open", True, []
         pr = dict(pull(repo, number), me=me)
         if pr["state"] != "open" or pr["author"] != me:
             raise Refused(f"the PR is {pr['state']} and by {pr['author']}")
@@ -750,11 +776,25 @@ def publish(entry, worktree, config, drafts, me):
                       "[.[] | [.id, .in_reply_to_id, .body]] | .[] | @json"):
             cid, parent, body = json.loads(row)
             threads.setdefault(parent or cid, []).append(body.strip())
-        push, posts, rerequest, ready = read_manifest(drafts, threads)
+        push, posts, rerequest, ready, head = read_manifest(drafts, threads, approved)
         comments = [(json.loads(x) or "").strip() for x in
                     gh(f"repos/{repo}/issues/{number}/comments?per_page=100", ".[].body | @json")]
+        if push and pr["head_owner"] != me and not approved:
+            # Not my repository: push only what I approve, the commit pinned.
+            sha = gate(entry, worktree, config, drafts, pr)
+            m = json.loads(draft_text(drafts, "publish.json"))
+            name = f"push-{sha[:7]}.json"
+            write_new(os.path.join(drafts, name), json.dumps(dict(m, head=sha), indent=1))
+            failed = track(slug, "approve", name, f"push {sha[:7]} to {pr['head_repo']} "
+                           f"{entry['branch']}, then publish what {name} lists")
+            raise Refused(f"the branch is in {pr['head_repo']}, not in my repositories; "
+                          + (f"track-entry approve failed: {failed}" if failed
+                             else "an approve: line asks you"))
         if push:
-            sha = gate_and_push(entry, worktree, config, drafts, pr)
+            sha = gate(entry, worktree, config, drafts, pr)
+            if approved and sha != head:
+                raise Refused(f"HEAD is {sha[:7]}, not the approved {head[:7]}")
+            push_head(worktree, pr, sha, entry["branch"])
             done.append(f"pushed {sha[:7]} to {entry['branch']}")
         posted = load(LEDGER)
         for what, cid, name, text in posts:
@@ -795,18 +835,18 @@ def publish(entry, worktree, config, drafts, me):
                 raise RuntimeError("gh pr ready failed: " + (r.stderr.strip().splitlines()
                                                              or [""])[-1])
             done.append("marked ready")
-        return "published: " + ("; ".join(done + skipped) or "nothing new"), False
+        return "published: " + ("; ".join(done + skipped) or "nothing new"), False, done
     except Refused as e:
-        return f"not published: {e}", True
+        return f"not published: {e}", True, done
     except (RuntimeError, IndexError, ValueError, subprocess.SubprocessError) as e:
         return (f"published: {'; '.join(done)}; then failed: {e}" if done
-                else f"not published: {e}"), True
+                else f"not published: {e}"), True, done
     finally:
         if done:
             failed = track(slug, "done", "published: " + "; ".join(done))
             if failed:
                 print(f"pr-shepherd: {slug}: track-entry done failed: {failed}")
-        if os.path.lexists(path):
+        if not approved and os.path.lexists(path):
             os.replace(path, os.path.join(drafts, "publish.last.json"))
 
 
@@ -896,9 +936,9 @@ def over_cap():
 
 
 def run_entry(entry, trigger, ticked=None, merged=False, pr=None, me=None):
-    """Start one headless run for the entry; with `ticked`, apply those
-    decisions instead of following the trigger; with `merged`, only update
-    the tracker after the merge. `pr` (from fetch) and `me` come from the
+    """Start one headless run for the entry; `ticked` are the ticked lines
+    it handles (one run per set of them); with `merged`, only update the
+    tracker after the merge. `pr` (from fetch) and `me` come from the
     poll; without them the PR is read from GitHub. Returns (status, message):
     "ok", "failed" (claude ran and failed or timed out) or "skipped" (claude
     did not start)."""
@@ -946,14 +986,9 @@ def run_entry(entry, trigger, ticked=None, merged=False, pr=None, me=None):
         if merged:
             prompt = MERGE_PROMPT.format(repo=entry["repo"], number=entry["number"], slug=slug,
                                          keep_days=KEEP_DAYS, drafts=drafts)
-        elif ticked:
-            prompt = DECIDE_PROMPT.format(ticked="\n".join(ticked), config=config, slug=slug,
-                                          worktree=worktree, drafts=drafts)
         else:
             prompt = PROMPT.format(trigger=trigger, repo=entry["repo"], number=entry["number"],
                                    config=config, slug=slug, worktree=worktree, drafts=drafts)
-        if not merged and pr["head_owner"] != me:
-            prompt += PUSH_NOTE.format(head_owner=pr["head_owner"] or "nobody", worktree=worktree)
         dirs = sorted({os.path.dirname(p) for p in ORG_FILES} | {config, drafts})
         claude = [CLAUDE, "-p", "--name", slug, "--permission-mode", "dontAsk",
                   "--max-budget-usd", BUDGET, "--output-format", "json",
@@ -984,7 +1019,7 @@ def run_entry(entry, trigger, ticked=None, merged=False, pr=None, me=None):
         ok = r is not None and r.returncode == 0 and not out.get("is_error")
         published, alarm = "", False
         if ok and not merged:
-            published, alarm = publish(entry, worktree, config, drafts, me)
+            published, alarm, _ = publish(entry, worktree, config, drafts, me)
         elif os.path.lexists(os.path.join(drafts, "publish.json")):
             published, alarm = "not published: the run failed", True
     if r is None:
@@ -1030,12 +1065,77 @@ def run_one(slug):
     return 0 if status == "ok" else 1
 
 
+def approve_lines(entry, lines):
+    """Publish the drafts of ticked approve: lines, without a run, while the
+    hash in the line still matches. Each line ends as posted, or as decided
+    with the reason it was not; a changed draft gets a new approve: line.
+    (status, message) like run_entry."""
+    slug = entry["slug"]
+    if org_unsaved(entry["org"]):
+        return "skipped", f"unsaved changes in {os.path.basename(entry['org'])}, save it"
+    os.makedirs(LOCKS, exist_ok=True)
+    with open(os.path.join(LOCKS, f"{slug}.lock"), "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "skipped", "another run holds the lock"
+        try:
+            me = gh("user", ".login")[0]
+        except (RuntimeError, IndexError, subprocess.SubprocessError) as e:
+            return "skipped", f"cannot reach GitHub: {e}"
+        config = f"{HOME}/.claude-work" if entry["org"].endswith("work.org") else f"{HOME}/.claude"
+        drafts = os.path.join(DRAFTS, slug)
+        worktree = find_worktree(entry["branch"]) if entry["branch"] else None
+        notes, alarm = [], False
+        for line in lines:
+            m = APPROVE_RE.match(line)
+            if not m:
+                why = "no draft hash in the line, not posted; a run can add a new approve: line"
+                track(slug, "decided", line[len("- [X] approve: "):], f"approve: {why}")
+                notes.append(why)
+                alarm = True
+                continue
+            what, digest, path = m.groups()
+            key, now = f"{digest} draft {path}", draft_hash(path)
+            if now != digest:
+                why = "the draft changed after the approve: line, not posted"
+                track(slug, "decided", key, f"approve: {what}: {why}")
+                if now and not track(slug, "approve", path, what):
+                    why += "; a new approve: line has its new hash"
+                notes.append(f"{what}: {why}")
+                alarm = True
+                continue
+            note, problem, done = publish(entry, worktree, config, drafts, me, approved=path)
+            if done:
+                track(slug, "posted", key, f"{what}, {note if problem else '; '.join(done)}")
+            else:
+                track(slug, "decided", key, f"approve: {what}: {note}")
+            notes.append(f"{what}: {note}")
+            alarm |= problem
+    msg = "; ".join(notes)
+    notify(f"pr-shepherd: {slug}" + (" needs you" if alarm else ""), msg, urgent=alarm)
+    return ("failed" if alarm else "ok"), msg
+
+
+def choice(line):
+    """(question, chosen option) of a ticked decide: line: the (chose: ...)
+    part, else the (recommended: ...) part."""
+    text = re.sub(r"^- \[[xX]\] decide: ", "", line)
+    marks = [m for m in (re.search(r"\(chose: ([^)]*)\)", text),
+                         re.search(r"\(recommended: ([^)]*)\)", text)) if m]
+    question = text[:min(m.start() for m in marks)].strip() if marks else text
+    return question, marks[0].group(1) if marks else "yes"
+
+
 def decisions(slots=None):
-    """Run every entry whose ticked decide: lines no run has handled yet, at
-    most `slots` runs; returns the number of runs. A skip is notified once
-    per reason for the same ticked lines (decisions.json keeps the reason);
-    a skip that waiting cannot fix (no :BRANCH:, no worktree, not my PR)
-    counts as handled."""
+    """Handle the ticked decide: and approve: lines of every entry that no
+    run has handled yet; returns the number of runs, at most `slots`.
+    Approve: lines publish their drafts without a run. Decide: lines start
+    one normal run with the choices as trigger; after a run that worked,
+    the poller marks each line decided. A skip is notified once per reason
+    for the same ticked lines (decisions.json keeps the reason); a skip that
+    waiting cannot fix (no :BRANCH:, no worktree, not my PR) counts as
+    handled."""
     n_runs = 0
     for entry in [e for e in open_entries(ORG_FILES) if e["ticked"]]:
         slug, ticked = entry["slug"], entry["ticked"]
@@ -1043,14 +1143,29 @@ def decisions(slots=None):
         if tried == ticked:
             print(f"skip {slug}: a run already handled these ticked lines; change them to retry")
             continue
-        held = ("" if entry["paused"]
-                else "no run left in this poll" if slots is not None and n_runs >= slots
-                else "daily cost cap reached" if over_cap() else "")
-        if held:
-            print(f"skip {slug}: {held}, the next poll tries again")
-            continue
-        status, msg = (("skipped", "the entry is PAUSED") if entry["paused"]
-                       else run_entry(entry, "ticked decisions", ticked=ticked))
+        approvals = [x for x in ticked if re.match(r"- \[[xX]\] approve:", x)]
+        decides = [choice(x) for x in ticked if x not in approvals]
+        if entry["paused"]:
+            status, msg = "skipped", "the entry is PAUSED"
+        elif approvals:  # no run, so no slot and no cost
+            status, msg = approve_lines(entry, approvals)
+            if status != "skipped":  # decide: lines wait for the next call
+                print(f"{'posted' if status == 'ok' else 'approval failed'} {slug}: {msg}")
+                continue
+        else:
+            held = ("no run left in this poll" if slots is not None and n_runs >= slots
+                    else "daily cost cap reached" if over_cap() else "")
+            if held:
+                print(f"skip {slug}: {held}, the next poll tries again")
+                continue
+            trigger = "Pablo decided: " + "; ".join(f"{q}: {c}" for q, c in decides)
+            status, msg = run_entry(entry, trigger, ticked=ticked)
+            if status == "ok":
+                for line, (question, option) in zip(ticked, decides):
+                    failed = track(slug, "decided", line[len("- [X] decide: "):],
+                                   f"{question}: {option}")
+                    if failed:
+                        print(f"pr-shepherd: {slug}: track-entry decided failed: {failed}")
         if status != "skipped":
             n_runs += 1
             print(f"{'decided' if status == 'ok' else 'decision run failed'} {slug}: {msg}")

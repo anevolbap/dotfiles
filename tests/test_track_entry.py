@@ -539,3 +539,78 @@ def test_run_ops_queue_and_are_checked_but_not_written(env):
     assert "no open box" in env.run("reject-dates", "tick", "address review", expect=1, **run)
     assert len(queue.read_text().splitlines()) == 2
     assert env.emacs_log() == []
+
+
+# approve: the line keeps the hash of the draft it approves
+
+
+def drafts(env, slug="reject-dates"):
+    """The drafts folder of `slug`, next to the PR_SHEPHERD_STATE of the env."""
+    path = env.dir / "shepherd" / "drafts" / slug
+    path.mkdir(parents=True, exist_ok=True)
+    env.env["PR_SHEPHERD_STATE"] = str(env.dir / "shepherd" / "seen.json")
+    return path
+
+
+def sha12(*parts):
+    import hashlib
+    return hashlib.sha256(b"".join(parts)).hexdigest()[:12]
+
+
+def test_approve_keeps_the_hash_and_path_of_the_draft(env):
+    d = drafts(env)
+    (d / "comment.md").write_text("Thanks, all done.")
+    env.run("reject-dates", "approve", "comment.md", "comment", "on", "the", "PR")
+    lines = entry(env.projects, "reject-dates")
+    want = (f"- [ ] approve: comment on the PR (sha256:{sha12(b'Thanks, all done.')} "
+            f"draft {d / 'comment.md'})")
+    assert want in lines
+    assert "NEXT: answer the approve: line above" in lines
+
+
+def test_approve_hash_covers_the_files_a_manifest_lists(env):
+    d = drafts(env)
+    (d / "reply.md").write_text("one")
+    (d / "push.json").write_text(json.dumps({"push": True, "head": "abc",
+                                             "replies": [{"comment_id": 1, "file": "reply.md"}]}))
+    env.run("reject-dates", "approve", "push.json", "push", "and", "reply")
+    (d / "reply.md").write_text("two")
+    env.run("reject-dates", "approve", "push.json", "push", "and", "reply", "again")
+    hashes = [x.split("(sha256:")[1][:12] for x in entry(env.projects, "reject-dates")
+              if x.startswith("- [ ] approve:")]
+    assert len(hashes) == 2 and hashes[0] != hashes[1]
+
+
+@pytest.mark.parametrize("name", ["../outside.md", "/etc/hostname", "link.md", "missing.md"])
+def test_approve_takes_only_a_file_in_the_drafts(env, name):
+    d = drafts(env)
+    (d.parent / "outside.md").write_text("x")
+    (d / "link.md").symlink_to(d.parent / "outside.md")
+    before = env.projects.read_text()
+    assert "drafts" in env.run("reject-dates", "approve", name, "post", "it", expect=1)
+    assert env.projects.read_text() == before
+
+
+def test_decided_also_closes_an_approve_line(env):
+    env.run("work-entry", "decided", "reply to the review", "draft changed, not posted")
+    assert f"- [X] decided [{TODAY}]: draft changed, not posted" in entry(env.work, "work-entry")
+
+
+@pytest.mark.parametrize("args, why", [
+    (("bare-issue", "status", "x"), "its own entry"),
+    (("reject-dates", "prop", "BRANCH", "main"), "prop"),
+    (("reject-dates", "decided", "x", "y"), "decided"),
+    (("reject-dates", "posted", "x", "y"), "posted"),
+    (("reject-dates", "tick", "decide: keep it"), "decide: and approve: lines"),
+])
+def test_a_run_cannot_answer_for_pablo(env, args, why):
+    env.run("reject-dates", "decide", "keep it?", "--recommended", "yes")
+    queue = env.dir / "drafts" / "track-entry.jsonl"
+    run = dict(PR_SHEPHERD_RUN="1", PR_SHEPHERD_SLUG="reject-dates", TRACK_ENTRY_QUEUE=str(queue))
+    assert why in env.run(*args, expect=1, **run)
+    assert not queue.exists()
+    # Without a queue (the poller applying one) the same limits hold.
+    run.pop("TRACK_ENTRY_QUEUE")
+    assert why in env.run(*args, expect=1, **run)
+    assert "queued" in env.run("reject-dates", "tick", "re-run CI", **dict(
+        run, TRACK_ENTRY_QUEUE=str(queue)))
