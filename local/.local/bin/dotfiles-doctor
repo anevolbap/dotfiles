@@ -118,7 +118,9 @@ def private_terms():
             continue
         found = True
         for n, line in enumerate(path.read_text().splitlines(), 1):
-            terms += [(f"{kind} {path.name}:{n}", re.compile(re.escape(u))) for u in URL.findall(line)]
+            # Without the scheme, so http://, https:// and a bare host all match.
+            terms += [(f"{kind} {path.name}:{n}", re.compile(re.escape(u.split("://", 1)[1]), re.I))
+                      for u in URL.findall(line)]
     path = home / ".config/dotfiles-doctor/private-terms"
     if path.exists():
         found = True
@@ -142,7 +144,10 @@ def scan_texts():
     given, the files in the working tree that git would commit.
     """
     sha, path, n = "", "", 0
-    out = git("log", "-p", "--no-color", "--no-ext-diff", "--format=%x00%h", *revs())
+    # A merge shows its diff against the first parent, so a line added while
+    # resolving a conflict is scanned too (git log -p skips merges otherwise).
+    out = git("log", "-p", "--diff-merges=first-parent", "--no-color", "--no-ext-diff",
+              "--format=%x00%h", *revs())
     for line in out.splitlines():
         if line.startswith("\0"):
             sha = line[1:]
@@ -214,7 +219,7 @@ def check_private(args):
     """Feeds, radios and private terms in commits, messages and the working tree.
 
     The lists come from the overlay: every URL in ~/.emacs.d/rss-feeds and
-    ~/.emacs.d/radios, and each line of ~/.config/dotfiles-doctor/private-terms
+    ~/.emacs.d/radios (without its scheme), and each line of ~/.config/dotfiles-doctor/private-terms
     (employer names, work commands, nicknames), matched without case.  The
     hit names the list line, never the value.  Skipped when no list exists.
     """
@@ -431,6 +436,9 @@ def main():
     ap.add_argument("--revs", nargs="+", metavar="COMMIT",
                     help="scan only these commits and their history, not the working "
                          "tree (the pre-push hook passes what it pushes)")
+    ap.add_argument("--no-skip", action="store_true",
+                    help="a skipped check counts as one that could not run (ERR); the "
+                         "pre-push hook uses it so a missing list cannot pass a push")
     ap.add_argument("-q", "--quiet", action="store_true", help="print only what needs attention")
     out = ap.add_mutually_exclusive_group()
     out.add_argument("--json", action="store_true", help="print the report as JSON")
@@ -467,6 +475,9 @@ def main():
 
 def report(selected, args):
     results = [row for fn in selected for row in doctorlib.run_check(fn, args, PROG)]
+    if args.no_skip:
+        results = [(ERROR if level == doctorlib.SKIP else level, name, msg, fix)
+                   for level, name, msg, fix in results]
     if args.json:
         json.dump(doctorlib.json_report(results, args.quiet), sys.stdout, indent=2)
         print()

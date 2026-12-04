@@ -110,6 +110,25 @@ def test_feed_in_message_names_the_list_line_not_the_url(repo, env):
     assert FEED not in p.stdout
 
 
+def test_feed_matches_with_another_scheme(repo, env):
+    commit(repo, env, {"a.txt": FEED.replace("https://", "http://") + "\n"})
+    p = doctor(repo, env, "--only", "private")
+    assert p.returncode == 2 and "feed rss-feeds:2 at" in p.stdout
+
+
+def test_leak_added_in_a_merge_resolution(repo, env):
+    git(repo, env, "checkout", "-q", "-b", "side")
+    commit(repo, env, {"side.txt": "side\n"})
+    git(repo, env, "checkout", "-q", "main")
+    commit(repo, env, {"main.txt": "main\n"})
+    git(repo, env, "merge", "-q", "--no-commit", "side")
+    (repo / "fix.txt").write_text(TOKEN + "\n")
+    git(repo, env, "add", "fix.txt")
+    git(repo, env, "commit", "-q", "-m", "merge side")
+    p = doctor(repo, env, "--only", "secrets", "--revs", git(repo, env, "rev-parse", "HEAD"))
+    assert p.returncode == 2 and "fix.txt:1" in p.stdout
+
+
 def test_private_term_matches_without_case(repo, env):
     commit(repo, env, {"emacs/x.el": f"(defun {TERM.upper()}-login ())\n"})
     p = doctor(repo, env, "--only", "private")
@@ -244,6 +263,51 @@ def test_hook_stops_unrelated_history(repo, env):
 def test_hook_lets_a_delete_through(repo, env):
     p = push(repo, env, f"(delete) {'0' * 40} refs/heads/old {'1' * 40}\n")
     assert p.returncode == 0
+
+
+def test_hook_stops_when_a_check_is_skipped(repo, env):
+    shutil.rmtree(Path(env["HOME"]))
+    Path(env["HOME"]).mkdir()
+    sha = commit(repo, env, {"a.txt": "a\n"})
+    p = push(repo, env, f"refs/heads/main {sha} refs/heads/main {'0' * 40}\n")
+    assert p.returncode == 1 and "no private lists" in p.stdout
+
+
+def test_hook_in_a_real_push(tmp_path, repo, env):
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], env=env, check=True)
+    git(repo, env, "remote", "add", "origin", str(remote))
+    (repo / ".git/hooks/pre-push").symlink_to(HOOK)
+    ok = subprocess.run(["git", "-C", str(repo), "push", "-q", "origin", "main"], env=env,
+                        capture_output=True, text=True)
+    assert ok.returncode == 0, ok.stderr
+    commit(repo, env, {"a.txt": TOKEN})
+    bad = subprocess.run(["git", "-C", str(repo), "push", "-q", "origin", "main"], env=env,
+                         capture_output=True, text=True)
+    assert bad.returncode != 0 and "push stopped" in bad.stderr
+    assert git(repo, env, "rev-parse", "main") != subprocess.run(
+        ["git", "-C", str(remote), "rev-parse", "main"], capture_output=True, text=True).stdout.strip()
+
+
+def test_agent_sends_report_and_new_commits(tmp_path, repo, env):
+    fakebin = tmp_path / "fakebin"
+    fakebin.mkdir()
+    (fakebin / "claude").write_text(
+        "#!/bin/bash\nprintf '%s\\n' \"$@\" > \"$FAKE_DIR/claude.args\"\n"
+        "cat > \"$FAKE_DIR/claude.stdin\"\nexit 7\n")
+    (fakebin / "claude").chmod(0o755)
+    env = dict(env, PATH=f"{fakebin}:{env['PATH']}", FAKE_DIR=str(tmp_path))
+    doctor(repo, env, "--mark-reviewed")
+    commit(repo, env, {"emacs/new.el": "(setq new-thing t)\n"}, msg="add new thing")
+    p = doctor(repo, env, "--only", "secrets", "--agent")
+    assert p.returncode == 7  # claude's exit status
+    args = (tmp_path / "claude.args").read_text()
+    assert args.startswith("-p\nThe text after this line is the output of dotfiles-doctor")
+    assert "--tools\nRead,Glob,Grep" in args
+    sent = (tmp_path / "claude.stdin").read_text()
+    assert "ok    secrets" in sent
+    assert "commits refs/doctor/reviewed..HEAD" in sent
+    assert "+(setq new-thing t)" in sent and "first" not in sent.split("---", 2)[-1]
 
 
 def test_doctor_dispatches_dotfiles():

@@ -5,7 +5,8 @@
 #
 # It runs the dotfiles-doctor of the checkout the hook links to, not the one
 # of the branch being pushed, so a branch cannot bring its own copy.  If that
-# copy is missing the push stops: the hook fails closed.
+# copy is missing, or a check is skipped (no overlay lists, no origin/main),
+# the push stops: the hook fails closed.
 here=$(dirname "$(readlink -f "$0")")
 doctor=$here/../local/.local/bin/dotfiles-doctor
 revs=()
@@ -14,7 +15,7 @@ while read -r _ sha _ _; do
     [[ $sha =~ ^0+$ ]] || revs+=("$sha")  # a branch delete sends no commits
 done
 ((${#revs[@]})) || exit 0
-"$doctor" --repo "$PWD" --quiet --only secrets,private,refs,emails --revs "${revs[@]}"
+"$doctor" --repo "$PWD" --quiet --no-skip --only secrets,private,refs,emails --revs "${revs[@]}"
 rc=$?
 if ((rc >= 2)); then
     echo "pre-push: dotfiles-doctor exit $rc, push stopped." >&2
