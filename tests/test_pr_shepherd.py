@@ -1262,6 +1262,9 @@ def test_runs_start_in_a_systemd_sandbox(env):
     env.run("--run-one", "reject-duplicate-dates")
     [args] = env.sandboxes()
     assert args[:5] == ["--user", "--wait", "--pipe", "--collect", "--quiet"]
+    # systemd-run expands ${VAR} and $$ in the command by default: the prompt
+    # must reach claude as written.
+    assert "--expand-environment=no" in args[:args.index("--")]
     assert f"--working-directory={env.worktree}" in args
     assert "--unit=pr-shepherd-run-reject-duplicate-dates" in args
     assert args[args.index("--") + 1] == env.env["PR_SHEPHERD_CLAUDE"]

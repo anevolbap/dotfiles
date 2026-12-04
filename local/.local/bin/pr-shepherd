@@ -100,8 +100,8 @@ A run:
 - runs `claude -p --permission-mode dontAsk` with a tool allowlist (no gh,
   git by subcommand), a $5 budget and a 45-minute timeout (a critical
   notification when it times out; the unit is stopped), in a sandbox:
-  `systemd-run --user --wait --pipe --collect` with the properties of
-  sandbox(). Read-only there: ~/.local/bin, ~/.local/state, ~/.config, the
+  `systemd-run --user --wait --pipe --collect --expand-environment=no` with
+  the properties of sandbox(). Read-only there: ~/.local/bin, ~/.local/state, ~/.config, the
   dotfiles repositories, the org files, the Claude settings, agents,
   commands, skills and hooks, git config and hooks, and .git/pr-gate.
   Hidden: ~/.config/gh, ~/.ssh, ~/.gnupg and /run/user/<uid>. Writable: the
@@ -642,8 +642,11 @@ def sandbox(worktree, config, drafts, gate=False):
 def sandboxed(argv, cwd, properties, env, unit):
     """The systemd-run command that runs `argv` in `cwd` in a transient unit
     with `properties` and only the environment of the user manager plus `env`;
-    it waits, passes stdin and stdout through and returns the exit status."""
-    return ["systemd-run", "--user", "--wait", "--pipe", "--collect", "--quiet", f"--unit={unit}",
+    it waits, passes stdin and stdout through and returns the exit status.
+    `argv` reaches the command as written: systemd-run would expand ${VAR}
+    and $$ in it."""
+    return ["systemd-run", "--user", "--wait", "--pipe", "--collect", "--quiet",
+            "--expand-environment=no", f"--unit={unit}",
             f"--working-directory={cwd}", *[f"--property={p}" for p in properties],
             f"--property=RuntimeMaxSec={TIMEOUT}", *[f"--setenv={k}={v}" for k, v in env.items()],
             "--", *argv]
