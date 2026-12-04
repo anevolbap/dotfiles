@@ -1,0 +1,10 @@
+[Unit]
+Description=Poll tracked PRs 5 minutes after the last save of an org file
+
+[Timer]
+# pr-shepherd-decisions.service restarts this timer on every save of
+# projects.org or work.org, so it fires 5 minutes after the last save. It is
+# not enabled on its own (no [Install] section).
+OnActiveSec=5min
+RemainAfterElapse=no
+Unit=pr-shepherd.service

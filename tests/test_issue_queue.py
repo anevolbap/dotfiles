@@ -460,7 +460,7 @@ def test_units_verify(tmp_path):
     if not shutil.which("systemd-analyze"):
         pytest.skip("no systemd-analyze")
     paths = []
-    for name in ("issue-queue.service", "issue-queue.timer", "pr-shepherd-decisions.service"):
+    for name in ("issue-queue.service", "issue-queue.timer", "issue-queue-take.service"):
         text = (UNITS / name).read_text().replace("%h/.local/bin/", f"{SCRIPT.parent}/")
         (tmp_path / name).write_text(text)
         paths.append(str(tmp_path / name))
@@ -486,9 +486,9 @@ def test_timer_runs_on_monday_morning():
     assert "Persistent=true" in lines
 
 
-def test_decisions_unit_takes_ticked_issues_after_the_decisions():
-    lines = (UNITS / "pr-shepherd-decisions.service").read_text().splitlines()
+def test_take_unit_turns_ticked_issues_into_entries():
+    lines = (UNITS / "issue-queue-take.service").read_text().splitlines()
     assert [x for x in lines if x.startswith("ExecStart=")] == [
-        "ExecStart=%h/.local/bin/pr-shepherd --decisions",
         "ExecStart=%h/.local/bin/issue-queue --take"]
     assert "EnvironmentFile=-%h/.config/issue-queue.env" in lines
+    assert "Type=oneshot" in lines

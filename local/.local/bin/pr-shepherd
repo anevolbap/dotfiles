@@ -3,7 +3,7 @@
 
     pr-shepherd                 poll every tracked PR (the timer runs this)
     pr-shepherd --run-one SLUG  start one headless run for that entry now
-    pr-shepherd --decisions     apply the decide: lines I ticked (the path unit runs this)
+    pr-shepherd --decisions     only handle the ticked decide: and approve: lines
 
 Reads open entries (TODO, ONGOING, PAUSED) that have a :SLUG: and a GitHub
 :PR: in projects.org and work.org. For each PR it fetches over the REST API:
@@ -154,13 +154,17 @@ with the reason. publish.json is then kept as publish.last.json.
 
 Ticked decisions: a run may leave `- [ ] decide: <question> (recommended:
 <option>)` and `- [ ] approve: <what> (sha256:<12 hex> draft <path>)` lines
-in an entry. Ticking one and saving the org file starts `--decisions`
-(pr-shepherd-decisions.path), which handles each entry that has ticked
-decide: or approve: lines; a PAUSED entry gets a notification instead, and
-its lines are handled once it resumes. Each poll does the same with the
-slots it has left, so a decision skipped because the org file was unsaved
-or the lock was held is handled without another save. A skip notifies once
-per reason for the same ticked lines.
+in an entry. Each poll, after the PRs, handles the entries with ticked
+decide: or approve: lines with the slots it has left (--decisions does only
+this). Saving an org file (pr-shepherd-decisions.path) restarts
+pr-shepherd-tick.timer, which polls 5 minutes after the last save. Ticks are
+handled only when the org file is PR_SHEPHERD_TICK_DELAY seconds old
+(default 300), so a tick can be undone, and only with PR_SHEPHERD_ACT set:
+when it is empty they are only logged ("would handle the ticked lines").
+A PAUSED entry gets a notification instead, and its lines are handled once
+it resumes. A decision skipped because the org file was unsaved or the lock
+was held is handled by a later poll without another save. A skip notifies
+once per reason for the same ticked lines.
 - Ticked approve: lines need no run. They wait while the entry has an open
   decide: line. Under the slug's lock the poller checks that the draft is a
   file in <drafts>/<slug>/ (no symlink on the way) and hashes it again
@@ -191,8 +195,8 @@ which stays on screen. The same ticked lines start at most one run
 loop; change the lines to retry.
 
 PR_SHEPHERD_ORG_FILES (colon-separated), PR_SHEPHERD_STATE,
-PR_SHEPHERD_CLAUDE and PR_SHEPHERD_TIMEOUT (seconds) override the inputs
-(tests). Output goes to the journal: journalctl --user -u pr-shepherd
+PR_SHEPHERD_CLAUDE, PR_SHEPHERD_TIMEOUT and PR_SHEPHERD_TICK_DELAY (seconds)
+override the inputs (tests). --run-one starts a run whatever ACT says. Output goes to the journal: journalctl --user -u pr-shepherd
 """
 
 import datetime
@@ -205,6 +209,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -237,6 +242,7 @@ BUDGET = "5"
 TIMEOUT = int(os.environ.get("PR_SHEPHERD_TIMEOUT", 45 * 60))
 TRIES = 2  # failed runs for one change before it is recorded as seen
 CI_RUNS = 2  # runs a day for CI failures alone, per PR; then a decide: line
+TICK_DELAY = int(os.environ.get("PR_SHEPHERD_TICK_DELAY", 300))  # seconds after a save
 HOOKS_MISSING = "guard hooks missing"
 MANIFEST_KEYS = {"push", "replies", "comments", "body", "rerequest", "ready"}
 MAX_TEXT = 60000  # bytes of one text to post
@@ -1257,6 +1263,17 @@ def decisions(slots=None):
         tried = load(TRIED).get(slug)
         if tried == ticked:
             print(f"skip {slug}: a run already handled these ticked lines; change them to retry")
+            continue
+        if not ACT:
+            print(f"would handle the ticked lines of {slug}: {'; '.join(ticked)}")
+            continue
+        try:
+            fresh = time.time() - os.stat(entry["org"]).st_mtime < TICK_DELAY
+        except OSError:
+            fresh = True
+        if fresh:
+            print(f"skip {slug}: the org file changed less than {TICK_DELAY}s ago; the ticks "
+                  "wait, so a tick can still be undone")
             continue
         approvals = [x for x in ticked if re.match(r"- \[[xX]\] approve:", x)]
         decides = [choice(x) for x in ticked if x not in approvals]

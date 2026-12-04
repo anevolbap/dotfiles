@@ -12,6 +12,7 @@ import fcntl
 import json
 import os
 import shlex
+import shutil
 import subprocess
 from datetime import date
 from pathlib import Path
@@ -207,6 +208,7 @@ class Env:
                         FAKE_GH_DIR=str(tmp_path), PR_SHEPHERD_ORG_FILES=str(self.org),
                         PR_SHEPHERD_STATE=str(self.state),
                         PR_SHEPHERD_CLAUDE=str(bin_dir / "claude"),
+                        PR_SHEPHERD_TICK_DELAY="0",
                         WT_GC_GLOBS=f"{tmp_path}/clones/*/",
                         # https://github.com/<repo>.git is tmp_path/github/<repo>.git
                         GIT_CONFIG_COUNT="1",
@@ -570,8 +572,7 @@ def test_failed_fetch_of_the_pr_head_is_told_to_the_run(env):
 UNITS = SCRIPT.parents[2] / ".config/systemd/user"
 
 
-@pytest.mark.parametrize("unit", ["pr-shepherd.service", "pr-shepherd-decisions.service",
-                                  "wt-gc.service"])
+@pytest.mark.parametrize("unit", ["pr-shepherd.service", "wt-gc.service"])
 def test_units_reach_github_over_https(unit):
     lines = (UNITS / unit).read_text().splitlines()
     for line in ("Environment=GIT_CONFIG_COUNT=1",
@@ -580,16 +581,59 @@ def test_units_reach_github_over_https(unit):
         assert line in lines, line
 
 
-def test_decisions_unit_loads_the_settings_of_the_poll():
+def test_a_save_starts_a_delayed_poll_and_takes_issues():
     lines = (UNITS / "pr-shepherd-decisions.service").read_text().splitlines()
-    assert "EnvironmentFile=-%h/.config/wt-gc.env" in lines
-    assert "EnvironmentFile=-%h/.config/pr-shepherd.env" in lines
+    assert [x for x in lines if x.startswith("ExecStart=")] == [
+        "ExecStart=/usr/bin/systemctl --user start --no-block issue-queue-take.service",
+        "ExecStart=/usr/bin/systemctl --user restart --no-block pr-shepherd-tick.timer"]
+    timer = (UNITS / "pr-shepherd-tick.timer").read_text().splitlines()
+    for line in ("OnActiveSec=5min", "RemainAfterElapse=no", "Unit=pr-shepherd.service"):
+        assert line in timer, line
+    assert not [x for x in timer if x.startswith("WantedBy=")]
+
+
+def test_units_verify(tmp_path):
+    if not shutil.which("systemd-analyze"):
+        pytest.skip("no systemd-analyze")
+    paths = []
+    for name in ("pr-shepherd.service", "pr-shepherd.timer", "pr-shepherd-decisions.path",
+                 "pr-shepherd-decisions.service", "pr-shepherd-tick.timer"):
+        text = (UNITS / name).read_text().replace("%h/.local/bin/", f"{SCRIPT.parent}/")
+        (tmp_path / name).write_text(text)
+        paths.append(str(tmp_path / name))
+    r = subprocess.run(["systemd-analyze", "--user", "verify", *paths], capture_output=True,
+                       text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+# Ticks wait PR_SHEPHERD_TICK_DELAY after the last save, and act only with ACT set
+
+
+def test_ticks_wait_for_the_tick_delay(env):
+    tick(env, "- [X] decide: rename x (recommended: keep)")
+    env.env["PR_SHEPHERD_TICK_DELAY"] = "300"
+    assert "the org file changed less than 300s ago" in env.run("--decisions")
+    assert env.calls() == []
+    old = env.org.stat().st_mtime - 400
+    os.utime(env.org, (old, old))
+    assert "decided reject-duplicate-dates" in env.run("--decisions")
+
+
+def test_without_act_ticks_are_only_logged(env):
+    tick(env, "- [X] decide: rename x (recommended: keep)")
+    del env.env["PR_SHEPHERD_ACT"]
+    assert "would handle the ticked lines of reject-duplicate-dates" in env.run("--decisions")
+    assert "would handle the ticked lines of reject-duplicate-dates" in env.run()
+    assert env.calls() == [] and "- [X] decide: rename x" in env.org.read_text()
 
 
 # Ticked decisions
 
 
 def tick(env, *lines):
+    """Add the lines above NEXT:, as Pablo would. Ticks act only with
+    PR_SHEPHERD_ACT set: "ready" unless the test set it."""
+    env.env.setdefault("PR_SHEPHERD_ACT", "ready")
     text = env.org.read_text().replace("NEXT: wait for review.",
                                        "\n".join(lines) + "\nNEXT: wait for review.", 1)
     env.org.write_text(text)
@@ -662,6 +706,7 @@ def test_an_approve_line_without_a_hash_is_not_posted(env):
 
 def approve(env, name, text, what="comment on the PR"):
     """Write the draft, add its approve: line with track-entry, tick it."""
+    env.env.setdefault("PR_SHEPHERD_ACT", "ready")
     env.drafts().mkdir(parents=True, exist_ok=True)
     (env.drafts() / name).write_text(text)
     env.track("reject-duplicate-dates", "approve", name, what)
@@ -1412,6 +1457,7 @@ def test_publisher_asks_before_pushing_to_a_branch_outside_my_repositories(env):
     assert f"push {head[:7]} to example-org/widget-kit feat/dup-dates" in line
     assert f"push-{head[:7]}.json" in line
     # Ticked, it pushes the pinned commit and posts what the run listed.
+    env.env["PR_SHEPHERD_ACT"] = "ready"
     env.org.write_text(env.org.read_text().replace("- [ ] approve:", "- [X] approve:"))
     env.run("--decisions")
     assert git("--git-dir", str(upstream), "rev-parse", "refs/heads/feat/dup-dates") == head
