@@ -62,7 +62,7 @@ import orgwrite  # noqa: E402
 
 HOME = os.path.expanduser("~")
 REPOS = os.environ.get(
-    "ISSUE_QUEUE_REPOS", "example-org/widget-kit example-org/GadgetPy pymc-devs/pymc"
+    "ISSUE_QUEUE_REPOS", "pymc-devs/pymc"
 ).split()
 LABELS = {
     x.strip().lower()

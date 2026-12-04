@@ -11,7 +11,7 @@ So every tracked entry needs an open TODO keyword and a `NEXT:` line. An entry w
 
 ## Pick the file
 
-- Paid work: `~/Documents/work/org/work.org`, under the project's top-level heading there. Same keywords and entry format as projects.org. Each top-level heading there has a `:CATEGORY:` property naming the Toggl project it is billed to (ClientCo, Labs); ClientCo work, Milestone milestone included, goes under a ClientCo-category heading. Work is code under `~/Documents/work/`, or anything that matches the routing notes at the top of work.org (read them first). This holds even when the same repo has personal entries in projects.org: decide by purpose, not by repo.
+- Paid work: `~/Documents/work/org/work.org`, under the project's top-level heading there. Same keywords and entry format as projects.org. Each top-level heading there has a `:CATEGORY:` property naming the Toggl project it is billed to. Work is code under `~/Documents/work/`, or anything that matches the routing notes at the top of work.org (read them first). This holds even when the same repo has personal entries in projects.org: decide by purpose, not by repo.
 - Work tied to a repo, PR or issue (open source or personal code): `~/Documents/org/projects.org`, under the project's top-level heading (`* GadgetPy`, `* dotfiles`, ...). Create the project heading if it is missing.
 - Anything else (a loose task, something to read, try or check later): `~/Documents/org/tasks.org`, as a child of `* Tasks to be reviewed`, appended at the end.
 - Do not write to `claude-sessions.org`. It is generated and rewritten wholesale.
