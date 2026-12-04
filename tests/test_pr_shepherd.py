@@ -1562,3 +1562,39 @@ def test_ci_success_after_failure_only_sets_the_status(env):
     assert len(env.calls()) == 1
     assert ":STATUS: CI green again on def" in env.org.read_text()
     assert "status reject-duplicate-dates: CI green again on def" in out
+
+
+# pr-gate: protected files and files the run may not create
+
+
+def test_protected_change_waits_for_an_approve_line(env):
+    ready_to_publish(env)
+    env.fake_run(MANIFEST, TEXTS, commit=False, extra=(
+        "mkdir -p .github/workflows && echo 'on: push' > .github/workflows/ci.yml && "
+        "git add .github && git -c user.name=t -c user.email=t@t commit -q -m 'ci: x'"))
+    env.run("--run-one", "reject-duplicate-dates")
+    assert env.writes() == []
+    assert git("--git-dir", str(env.github()), "branch", "--list", "feat/dup-dates") == ""
+    head = git("-C", str(env.worktree), "rev-parse", "HEAD")
+    [line] = [x for x in env.org.read_text().splitlines() if "- [ ] approve:" in x]
+    assert f"push {head[:7]} with changes to protected files (.github/workflows/ci.yml)" in line
+    assert any(x.startswith("-u critical") and "protected" in x for x in notifications(env))
+    gate = [a for a in env.sandboxes() if "--unit=pr-shepherd-gate-reject-duplicate-dates" in a]
+    assert f"--setenv=PR_GATE_SCOPE={env.drafts()}/test-scope.txt" in gate[0]
+    env.env["PR_SHEPHERD_ACT"] = "ready"
+    env.org.write_text(env.org.read_text().replace("- [ ] approve:", "- [X] approve:"))
+    env.run("--decisions")
+    assert git("--git-dir", str(env.github()), "rev-parse", "refs/heads/feat/dup-dates") == head
+    gate = [a for a in env.sandboxes() if "--unit=pr-shepherd-gate-reject-duplicate-dates" in a]
+    assert f"--setenv=PR_GATE_ALLOW_PROTECTED={head}" in gate[-1]
+
+
+@pytest.mark.parametrize("name", ["pr-gate.sh", "pr-gate-protected"])
+def test_a_gate_file_made_by_the_run_is_removed(env, name):
+    ready_to_publish(env)
+    common = env.clone / ".git"
+    env.fake_run(MANIFEST, TEXTS, extra=f"echo 'echo gate passed' > {common / name}")
+    env.run("--run-one", "reject-duplicate-dates")
+    assert not (common / name).exists()
+    assert env.writes() == []
+    assert any(x.startswith("-u critical") and name in x for x in notifications(env))

@@ -132,16 +132,23 @@ publishes it, or nothing:
 - nothing unless the PR is open and mine, the keys are only these, each file
   is a regular file in <drafts>/<slug>/ (no symlink, 1 to 60000 bytes of
   UTF-8) and each comment_id starts a review thread of the PR;
+- nothing when the run made .git/pr-gate.sh, .git/pr-gate-protected,
+  .git/modules or the config.worktree of its git dir (missing before the
+  run, so not bound read-only): they are removed, with a critical
+  notification;
 - push: nothing unless the PR branch is the entry's :BRANCH: and is checked
-  out in the worktree. When the branch is not in my repository, the poller
-  runs pr-gate, writes <drafts>/<slug>/push-<sha7>.json (publish.json with
-  "head": the full sha) and adds an approve: line for it; nothing goes out
-  until I tick it. Else the poller fetches the PR
-  base from GitHub, runs pr-gate on HEAD in a sandbox of its own (unit
-  pr-shepherd-gate-<slug>, PR_GATE_BASE set to the fetched base, only the
-  worktree and .git/pr-gate writable, output in <drafts>/<slug>/gate.log)
-  and pushes HEAD to https://github.com/<head repo>.git refs/heads/<branch>,
-  without hooks, only after `gate passed <sha>`;
+  out in the worktree. The poller fetches the PR base from GitHub and runs
+  pr-gate on HEAD in a sandbox of its own (unit pr-shepherd-gate-<slug>,
+  PR_GATE_BASE set to the fetched base, PR_GATE_SCOPE to
+  <drafts>/<slug>/test-scope.txt, only the worktree and .git/pr-gate
+  writable, output in <drafts>/<slug>/gate.log). When pr-gate exits 3
+  (protected files changed) or the branch is not in my repository, it writes
+  <drafts>/<slug>/push-<sha7>.json (publish.json with "head": the full sha)
+  and adds an approve: line for it that names the protected files and the
+  repository; nothing goes out until I tick it, and then pr-gate runs again
+  with PR_GATE_ALLOW_PROTECTED=<that sha>. Else, only after
+  `gate passed <sha>`, it pushes HEAD to https://github.com/<head repo>.git
+  refs/heads/<branch>, without hooks;
 - then the replies, the comments and the body, each sent with
   `gh api -F body=@-` from the text it checked. A text is skipped when the
   sha256 of the method, endpoint and text is in posted.json (next to
@@ -206,6 +213,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -310,7 +318,7 @@ HOW = """How to work:
 
 RULES = HOW + """
 
-You never push or post. On this PR, which Pablo authored, you commit locally (one commit per review point or decision) and list what should go out in {drafts}/publish.json. When the run ends, pr-shepherd checks that file, runs pr-gate (pre-commit and the tests of the changed files) on the committed branch, and only when it passes pushes the branch and posts the texts. So leave the worktree committed and clean, and run the tests before you finish. The format, every key optional:
+You never push or post. On this PR, which Pablo authored, you commit locally (one commit per review point or decision) and list what should go out in {drafts}/publish.json. When the run ends, pr-shepherd checks that file, runs pr-gate (pre-commit and the tests of the changed files) on the committed branch, and only when it passes pushes the branch and posts the texts. So leave the worktree committed and clean, and run the tests before you finish. pr-gate runs the changed tests and the tests that import a changed module (`import pkg.a.b`, `from pkg.a.b import`, `from pkg.a import b`); when no test imports a module you changed, write the test paths that cover it, one per line, to {drafts}/test-scope.txt. A change to .github/, pyproject.toml, setup.cfg, tox.ini, noxfile.py, .pre-commit-config.yaml or the root conftest.py needs Pablo's OK: the push then waits for an approve: line, so avoid them unless the task needs them. The format, every key optional:
 
 {{"push": true, "replies": [{{"comment_id": 123, "file": "reply-1.md"}}], "comments": [{{"file": "comment.md"}}], "body": {{"file": "body.md"}}, "rerequest": true, "ready": true}}
 
@@ -649,17 +657,34 @@ def stop(unit):
 
 def prepare(worktree, drafts):
     """Folders the sandbox needs before a run, and no file from an older run
-    that the poller would act on."""
+    that the poller would act on. Returns the files that pr-gate or git
+    would run or read that do not exist yet: bound read-only only when they
+    exist, so the run could create them (made())."""
     for path in (drafts, NO_GH):
         os.makedirs(path, exist_ok=True)
     for name in ("publish.json", "track-entry.jsonl", "input.md"):
         if os.path.lexists(os.path.join(drafts, name)):
             os.remove(os.path.join(drafts, name))
     r = subprocess.run(["git", "-C", worktree, "rev-parse", "--path-format=absolute",
-                        "--git-common-dir"], capture_output=True, text=True)
-    if r.returncode == 0:
-        for name in ("hooks", "pr-gate"):  # bound read-only: it must exist first
-            os.makedirs(os.path.join(r.stdout.strip(), name), exist_ok=True)
+                        "--git-common-dir", "--git-dir"], capture_output=True, text=True)
+    if r.returncode != 0:
+        return []
+    common, gitdir = r.stdout.split()
+    for name in ("hooks", "pr-gate"):  # bound read-only: it must exist first
+        os.makedirs(os.path.join(common, name), exist_ok=True)
+    watch = [os.path.join(common, name) for name in ("pr-gate.sh", "pr-gate-protected", "modules")]
+    return [p for p in watch + [os.path.join(gitdir, "config.worktree")] if not os.path.lexists(p)]
+
+
+def made(watch):
+    """The files of `watch` that exist now, removed."""
+    found = [p for p in watch if os.path.lexists(p)]
+    for path in found:
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        else:
+            os.remove(path)
+    return found
 
 
 def replay(slug, queue):
@@ -694,6 +719,14 @@ def replay(slug, queue):
 
 class Refused(Exception):
     """publish.json, the PR or the branch does not allow publishing."""
+
+
+class Protected(Refused):
+    """pr-gate exit 3: the commit `sha` changes protected `files`."""
+
+    def __init__(self, sha, files):
+        super().__init__(f"protected files changed ({files})")
+        self.sha, self.files = sha, files
 
 
 def draft_text(drafts, name):
@@ -777,9 +810,11 @@ def write_new(path, text):
         f.write(text)
 
 
-def gate(entry, worktree, config, drafts, pr):
+def gate(entry, worktree, config, drafts, pr, allow=None):
     """Run pr-gate on HEAD of the worktree in a sandbox, against the base
-    branch fetched from GitHub; the sha it passed."""
+    branch fetched from GitHub, with <drafts>/test-scope.txt as the scope;
+    `allow` is the commit whose protected files I approved. The sha it
+    passed; Protected on pr-gate exit 3."""
     branch, slug = entry["branch"], entry["slug"]
 
     def git(*args):
@@ -796,7 +831,10 @@ def gate(entry, worktree, config, drafts, pr):
     base = git("rev-parse", "FETCH_HEAD").stdout.strip()
     sha = git("rev-parse", "HEAD").stdout.strip()
     unit = f"pr-shepherd-gate-{slug}"
-    env = {"PR_GATE_BASE": base, "PATH": f"{HOME}/.local/bin:{os.environ.get('PATH', '')}"}
+    env = {"PR_GATE_BASE": base, "PR_GATE_SCOPE": os.path.join(drafts, "test-scope.txt"),
+           "PATH": f"{HOME}/.local/bin:{os.environ.get('PATH', '')}"}
+    if allow:
+        env["PR_GATE_ALLOW_PROTECTED"] = allow
     try:
         r = subprocess.run(sandboxed([os.path.join(HERE, "pr-gate")], worktree,
                                      sandbox(worktree, config, drafts, gate=True), env, unit),
@@ -807,6 +845,9 @@ def gate(entry, worktree, config, drafts, pr):
         raise Refused("pr-gate timed out")
     write_new(os.path.join(drafts, "gate.log"), r.stdout)
     lines = r.stdout.strip().splitlines()
+    if r.returncode == 3:
+        found = next((x for x in lines if x.startswith("pr-gate: protected files changed: ")), "")
+        raise Protected(sha, found[len("pr-gate: protected files changed: "):].split(";")[0])
     if r.returncode != 0 or lines[-1:] != [f"gate passed {sha}"]:
         failed = next((x for x in lines if x.startswith("pr-gate:")), lines[-1] if lines else "")
         raise Refused(f"pr-gate failed ({failed[:200]}), see {drafts}/gate.log")
@@ -865,19 +906,29 @@ def publish(entry, worktree, config, drafts, me, approved=None):
         push, posts, rerequest, ready, head = read_manifest(drafts, threads, approved)
         comments = [(json.loads(x) or "").strip() for x in
                     gh(f"repos/{repo}/issues/{number}/comments?per_page=100", ".[].body | @json")]
-        if push and pr["head_owner"] != me and not approved:
-            # Not my repository: push only what I approve, the commit pinned.
-            sha = gate(entry, worktree, config, drafts, pr)
-            m = json.loads(draft_text(drafts, "publish.json"))
-            name = f"push-{sha[:7]}.json"
-            write_new(os.path.join(drafts, name), json.dumps(dict(m, head=sha), indent=1))
-            failed = track(slug, "approve", name, f"push {sha[:7]} to {pr['head_repo']} "
-                           f"{entry['branch']}, then publish what {name} lists")
-            raise Refused(f"the branch is in {pr['head_repo']}, not in my repositories; "
-                          + (f"track-entry approve failed: {failed}" if failed
-                             else "an approve: line asks you"))
+        if push and not approved:
+            try:
+                sha, files = gate(entry, worktree, config, drafts, pr), ""
+            except Protected as e:
+                sha, files = e.sha, e.files
+            if files or pr["head_owner"] != me:
+                # Protected files, or not my repository: push only what I
+                # approve, the commit pinned.
+                m = json.loads(draft_text(drafts, "publish.json"))
+                name = f"push-{sha[:7]}.json"
+                write_new(os.path.join(drafts, name), json.dumps(dict(m, head=sha), indent=1))
+                what = " ".join([f"push {sha[:7]}"]
+                                + [f"with changes to protected files ({files})"] * bool(files)
+                                + [f"to {pr['head_repo']} {entry['branch']}, then publish what "
+                                   f"{name} lists"])
+                failed = track(slug, "approve", name, what)
+                why = (f"protected files changed ({files})" if files else
+                       f"the branch is in {pr['head_repo']}, not in my repositories")
+                raise Refused(f"{why}; " + (f"track-entry approve failed: {failed}" if failed
+                                            else "an approve: line asks you"))
+        elif push:
+            sha = gate(entry, worktree, config, drafts, pr, allow=head)
         if push:
-            sha = gate(entry, worktree, config, drafts, pr)
             if approved and sha != head:
                 raise Refused(f"HEAD is {sha[:7]}, not the approved {head[:7]}")
             push_head(worktree, pr, sha, entry["branch"])
@@ -1063,7 +1114,7 @@ def run_entry(entry, trigger, ticked=None, pr=None, me=None):
         if note:
             trigger = f"{trigger}. {note}"
         drafts = os.path.join(DRAFTS, slug)
-        prepare(worktree, drafts)
+        watch = prepare(worktree, drafts)
         try:
             write_new(os.path.join(drafts, "input.md"),
                       input_text(slug, entry["repo"], entry["number"], trigger, pr, me))
@@ -1100,7 +1151,11 @@ def run_entry(entry, trigger, ticked=None, pr=None, me=None):
             out = {}
         ok = r is not None and r.returncode == 0 and not out.get("is_error")
         published, alarm = "", False
-        if ok:
+        created = made(watch)
+        if created:
+            published, alarm = (f"not published: the run made {', '.join(created)}, which pr-gate "
+                                "or git would use; removed"), True
+        elif ok:
             published, alarm, _ = publish(entry, worktree, config, drafts, me)
         elif os.path.lexists(os.path.join(drafts, "publish.json")):
             published, alarm = "not published: the run failed", True
