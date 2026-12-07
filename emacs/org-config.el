@@ -125,6 +125,11 @@ They join the agenda files, and the Work agenda command reads only these.")
      (800 1000 1200 1400 1600 1800 2000)
      " ┄┄┄┄┄ " "┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄"))
   (org-agenda-current-time-string "◀── now")
+  ;; A repeating entry shows only on its current date, not on every future
+  ;; repeat in multi-day views. Once it is marked DONE it moves to the next
+  ;; date and stays hidden until then. For an early reminder, give it a
+  ;; DEADLINE with a lead time, e.g. <2026-01-01 +1m -3d>.
+  (org-agenda-show-future-repeats nil)
 
   ;; Custom agenda commands
   (org-agenda-custom-commands
@@ -233,7 +238,9 @@ They join the agenda files, and the Work agenda command reads only these.")
       ((org-agenda-finalize-hook '(ao/agenda-insert-next-actions))))
      ("A" "Daily agenda and top priority tasks"
       ((agenda "" ((org-agenda-span 1)
-                   (org-deadline-warning-days 0)
+                   ;; 0 would ignore per-entry lead times. With 1, a
+                   ;; DEADLINE with a -Nd cookie shows N days early.
+                   (org-deadline-warning-days 1)
                    (org-scheduled-past-days 0)
                    (org-agenda-day-face-function (lambda (date) 'org-agenda-date))
                    (org-agenda-format-date "%A %-e %B %Y")
