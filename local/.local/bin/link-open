@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""link-open: open a link picked in foot: web links in the browser, file paths in Emacs.
+
+    link-open <url-or-path>
+
+foot runs it from URL mode (OSC 8 links and plain URLs) and from the [paths]
+regex mode (file paths such as src/app.py:42), see sway/.config/foot/foot.ini.
+
+- http(s) and other non-file URLs go to xdg-open.
+- file:// URLs and paths open in Emacs at the line (and column) given as
+  path:LINE, path:LINE:COL or path#LLINE.
+- A relative path is resolved against the working directory of the process
+  that runs in the focused window (the shell or the claude session there),
+  since foot starts this script in its own directory.
+
+Emacs: emacsclient reaches the daemon. When the daemon has a visible graphical
+frame the file opens there, else in a new frame; then sway focuses Emacs.
+Without a daemon, or for a path that does not exist, it falls back to xdg-open.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+POSITION = re.compile(r"(?:#L(\d+)|:(\d+)(?::(\d+))?)$")
+
+
+def split_position(text):
+    """('path', line, col) from path, path:L, path:L:C or path#LL; line and col may be None."""
+    m = POSITION.search(text)
+    if not m:
+        return text, None, None
+    line = m.group(1) or m.group(2)
+    return text[:m.start()], int(line), int(m.group(3)) if m.group(3) else None
+
+
+def focused_pid():
+    try:
+        tree = json.loads(subprocess.run(["swaymsg", "-t", "get_tree"], capture_output=True,
+                                         text=True, timeout=5).stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    todo = [tree]
+    while todo:
+        node = todo.pop()
+        if node.get("focused"):
+            return node.get("pid")
+        todo += node.get("nodes", []) + node.get("floating_nodes", [])
+    return None
+
+
+def children():
+    """ppid -> child pids, for every process."""
+    tree = {}
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit():
+            try:
+                ppid = int((entry / "stat").read_text().rsplit(")", 1)[1].split()[1])
+            except (OSError, IndexError, ValueError):
+                continue
+            tree.setdefault(ppid, []).append(int(entry.name))
+    return tree
+
+
+def window_cwds():
+    """Working directories under the focused window, newest process first."""
+    pid = focused_pid()
+    if not pid:
+        return []
+    tree, todo, found = children(), [pid], []
+    while todo:
+        p = todo.pop()
+        found.append(p)
+        todo += tree.get(p, [])
+    cwds = []
+    for p in sorted(found, reverse=True):
+        try:
+            cwd = os.readlink(f"/proc/{p}/cwd")
+        except OSError:
+            continue
+        if cwd not in cwds:
+            cwds.append(cwd)
+    return cwds
+
+
+def resolve(path):
+    path = os.path.expanduser(path)
+    if os.path.isabs(path):
+        return path if os.path.exists(path) else None
+    for cwd in window_cwds():
+        candidate = os.path.join(cwd, path)
+        if os.path.exists(candidate):
+            return candidate
+    return None
+
+
+def emacs(path, line, col):
+    visible = subprocess.run(
+        ["emacsclient", "-e",
+         "(seq-some (lambda (f) (and (frame-visible-p f) (display-graphic-p f))) (frame-list))"],
+        capture_output=True, text=True)
+    if visible.returncode != 0:
+        return False
+    args = ["emacsclient", "-n"] + ([] if visible.stdout.strip() == "t" else ["-c"])
+    if line:
+        args.append(f"+{line}:{col}" if col else f"+{line}")
+    if subprocess.run(args + [path], capture_output=True).returncode != 0:
+        return False
+    subprocess.run(["swaymsg", "[app_id=\"emacs\"] focus"], capture_output=True)
+    return True
+
+
+def main():
+    if len(sys.argv) != 2:
+        print(__doc__.split("\n\n")[1], file=sys.stderr)
+        return 2
+    target = sys.argv[1]
+    url = urlparse(target)
+    if url.scheme == "file":
+        target = unquote(url.path) + (f"#{url.fragment}" if url.fragment else "")
+    elif re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*://", target):  # app.py:42 has no //
+        return subprocess.run(["xdg-open", target]).returncode
+    path, line, col = split_position(target)
+    full = resolve(path)
+    if full and emacs(full, line, col):
+        return 0
+    return subprocess.run(["xdg-open", full or target]).returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

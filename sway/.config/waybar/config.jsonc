@@ -1,8 +1,16 @@
 {
     "position": "top",
     "modules-left": ["sway/workspaces", "sway/mode"],
-    "modules-right": ["bluetooth", "battery", "clock", "tray"],
+    "modules-right": ["custom/claude", "bluetooth", "battery", "clock", "tray"],
 
+    // Claude Code sessions: ! needs you, ● done, ○ working (claude-fleet).
+    // Click jumps to the next session that waits on you, like $mod+n.
+    "custom/claude": {
+        "exec": "~/.local/bin/claude-fleet bar",
+        "return-type": "json",
+        "interval": 5,
+        "on-click": "~/.local/bin/claude-fleet next"
+    },
     "battery": {
         "states": { "warning": 30, "critical": 15 },
         "format": "{icon} {capacity}%",

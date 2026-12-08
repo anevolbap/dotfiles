@@ -18,7 +18,7 @@ packages. The `Makefile` links each one into place.
 | `local/`       | Scripts in `~/.local/bin`, systemd user units, global gitignore | `~`          |
 | `claude/`      | Claude Code agents, commands and skills         | `~/.claude`, `~/.claude-*`   |
 | `dunst/`       | dunst notification daemon, replaces xfce4-notifyd | `~`                        |
-| `sway/`        | sway window manager config                      | `~`                          |
+| `sway/`        | sway, waybar and foot config                    | `~`                          |
 | `system/`      | systemd-sleep hook (needs root, uses `ln`)      | `/lib/systemd/system-sleep`  |
 | `system/apt/`  | apt hook `apt-space-guard` (`make apt-hook`, root-owned copy) | `/usr/local/sbin`, `/etc/apt/apt.conf.d` |
 
@@ -54,12 +54,15 @@ orderless, consult, embark, corfu, and cape. Python uses eglot with the
 
 - `browser-session-snapshot`: keeps dated copies of the Firefox session files, which Firefox overwrites every few seconds.
 - `claude-branch-check`: Claude Code hook that blocks commits on shared branches.
+- `claude-fleet`: the Claude Code sessions on this machine, from `claude agents --json`. `bar` feeds the waybar module (! needs you, ● done, ○ working); `next` focuses the next session that waits on you (`$mod+n` in sway, or a click on the module).
 - `claude-publish-guard`: Claude Code hook that lets agents push and post only to my own repositories; elsewhere it blocks or asks.
+- `claude-statusline`: Claude Code status line: model, folder, branch and the share of the context window in use, green, yellow, then red from 80%.
 - `claude-token-report`: shows where Claude Code tokens go, from the transcripts.
-- `corne-rgb-alert`: makes the Corne blink over Raw HID (see [docs/corne-rgb-alert.md](docs/corne-rgb-alert.md)).
+- `corne-rgb-alert`: makes the Corne blink over Raw HID, in one colour pair for done, one for blocked on a permission prompt and one for a failed turn; quiet when `CLAUDE_QUIET` is set (see [docs/corne-rgb-alert.md](docs/corne-rgb-alert.md)).
 - `doctor`: one entry point for the `*-doctor` scripts: `doctor storage` runs `storage-doctor`, `doctor sleep` runs `sleep-doctor`.
 - `doctorlib.py`: code the `*-doctor` scripts share (running tools, the parser, check levels and report output, notifications, the claude hand-off).
 - `dotfiles-doctor`: checks this public repo before a push: secrets, feeds, radios and terms from the private overlay, history unrelated to `origin/main`, non-noreply emails, untracked files, README coverage, `settings.org` tangle and syntax. It prints where a private value is, never the value. `--agent` asks claude to review the commits since the last `--mark-reviewed`.
+- `link-open`: opens a link picked in foot (`Control+Shift+o` for URLs, `Control+Shift+p` for file paths): web links in the browser, `path:line` in Emacs at that line. Relative paths resolve against the folder of the program in the focused window.
 - `notify-when-done`: runs a command and sends a desktop notification when it ends.
 - `org-agent-apply`: applies the triage proposals ticked in `review-triage.org`.
 - `org-review-triage`: runs Claude headless to propose actions for the REVIEW entries in `tasks.org`.

@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+#
+# claude-statusline — Claude Code status line: model, folder, git branch and
+# how much of the context window is used.
+#
+# Claude Code runs it with the session JSON on stdin and shows the first line
+# it prints. The context share is green below 50%, yellow below 80% and red
+# from 80%, so a session close to compaction stands out.
+#
+# Setup, in ~/.claude/settings.json:
+#     "statusLine": {"type": "command", "command": "$HOME/.local/bin/claude-statusline"}
+
+input=$(cat)
+model=$(jq -r '.model.display_name // empty' <<<"$input")
+dir=$(jq -r '.workspace.current_dir // .cwd // empty' <<<"$input")
+used=$(jq -r '.context_window.used_percentage // empty' <<<"$input")
+
+line="$model"
+[ -n "$dir" ] && line="$line · ${dir##*/}"
+branch=$(git -C "${dir:-.}" branch --show-current 2>/dev/null)
+[ -n "$branch" ] && line="$line ($branch)"
+
+if [ -n "$used" ]; then
+    pct=${used%.*}
+    if [ "$pct" -ge 80 ]; then color=31; elif [ "$pct" -ge 50 ]; then color=33; else color=32; fi
+    line="$line · \033[${color}mctx ${pct}%\033[0m"
+fi
+printf '%b\n' "$line"
