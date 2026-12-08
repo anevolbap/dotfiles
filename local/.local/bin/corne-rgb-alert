@@ -1,11 +1,21 @@
 #!/usr/bin/env python3
 """
-corne-rgb-alert — trigger a rainbow-blinking alert on the Corne keyboard.
+corne-rgb-alert — trigger a blinking alert on the Corne keyboard.
 
 Sends a Raw HID packet (command 0x01) to the first QMK device that exposes
 the standard Raw HID usage page (0xFF60 / usage 0x0061).  The keyboard
-firmware then blinks through rainbow colours for ~4 seconds and restores
-the previous RGB state automatically.
+firmware then blinks for ~4 seconds and restores the previous RGB state
+automatically.
+
+Run as a Claude Code hook, it reads the hook JSON on stdin and picks the
+colours from the event (byte 1 of the packet):
+    0 done     Stop, and any other Notification   blue / orange
+    1 blocked  Notification for a permission prompt or a question   red / yellow
+    2 offline  StopFailure (the turn failed, e.g. the API was unreachable)   purple / cyan
+Firmware older than this ignores byte 1 and blinks blue / orange for all.
+
+With CLAUDE_QUIET set, it does nothing. Scripts that run claude -p unattended
+(pr-shepherd) set it, so their runs do not look like a session waiting on you.
 
 Requirements (Linux):
     pip install hid          # hidapi Python bindings
@@ -20,6 +30,7 @@ Udev rule (run once as root, then reload rules):
 import sys
 import os
 import glob
+import json
 
 # ---------------------------------------------------------------------------
 # QMK Raw HID constants
@@ -27,6 +38,7 @@ import glob
 QMK_USAGE_PAGE = 0xFF60
 QMK_USAGE      = 0x0061
 COMMAND_ALERT  = 0x01
+KIND_DONE, KIND_BLOCKED, KIND_OFFLINE = 0, 1, 2
 
 # Expected first bytes of the Raw HID report descriptor: Usage Page (0xFF60), Usage (0x0061)
 _RAW_HID_DESC_PREFIX = bytes([0x06, 0x60, 0xFF, 0x09, 0x61])
@@ -67,7 +79,20 @@ def find_keyboard():
     return None
 
 
-def send_alert():
+def alert_kind(hook_json):
+    """The alert kind for a Claude Code hook payload (KIND_DONE when unknown)."""
+    try:
+        event = json.loads(hook_json)
+    except ValueError:
+        return KIND_DONE
+    if event.get("hook_event_name") == "StopFailure":
+        return KIND_OFFLINE
+    if event.get("notification_type") in ("permission_prompt", "elicitation_dialog"):
+        return KIND_BLOCKED
+    return KIND_DONE
+
+
+def send_alert(kind=KIND_DONE):
     try:
         import hid
     except ImportError:
@@ -83,7 +108,7 @@ def send_alert():
     # Raw HID interface; write directly to the device node instead.
     if os.path.isdir("/sys/class/hidraw"):
         try:
-            packet = bytes([COMMAND_ALERT]) + bytes(31)
+            packet = bytes([COMMAND_ALERT, kind]) + bytes(30)
             with open(path, "wb") as f:
                 f.write(packet)
         except Exception as exc:
@@ -99,6 +124,7 @@ def send_alert():
         # Raw HID packets are 32 bytes; prepend report-ID 0x00.
         packet = [0x00] + [0x00] * 32
         packet[1] = COMMAND_ALERT
+        packet[2] = kind
         h.write(packet)
         h.close()
     except Exception as exc:
@@ -107,4 +133,6 @@ def send_alert():
 
 
 if __name__ == "__main__":
-    send_alert()
+    if os.environ.get("CLAUDE_QUIET"):
+        sys.exit(0)
+    send_alert(KIND_DONE if sys.stdin.isatty() else alert_kind(sys.stdin.read()))

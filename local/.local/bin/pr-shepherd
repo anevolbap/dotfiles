@@ -99,6 +99,8 @@ A run:
   runs both claude-publish-guard and claude-branch-check as PreToolUse hooks
   for Bash;
 - uses ~/.claude-work for work.org entries and ~/.claude for the rest;
+- sets CLAUDE_QUIET for the run, so corne-rgb-alert does not blink the
+  keyboard as if a session were waiting on you;
 - runs `claude -p --permission-mode dontAsk` with a tool allowlist (no gh,
   git by subcommand), a $5 budget and a 45-minute timeout (a critical
   notification when it times out; the unit is stopped), in a sandbox:
@@ -1142,6 +1144,7 @@ def run_entry(entry, trigger, ticked=None, pr=None, me=None):
                "PR_SHEPHERD_DRAFTS": drafts, "PR_SHEPHERD_STATE": STATE,
                "PR_SHEPHERD_ORG_FILES": ":".join(ORG_FILES), "TRACK_ENTRY_QUEUE": queue,
                "GH_CONFIG_DIR": NO_GH, "DISABLE_AUTOUPDATER": "1",
+               "CLAUDE_QUIET": "1",  # no keyboard alert: nobody waits on this run
                "PATH": f"{HOME}/.local/bin:{os.environ.get('PATH', '')}"}
         unit = f"pr-shepherd-run-{slug}"
         try:

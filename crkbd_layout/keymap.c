@@ -76,8 +76,10 @@ const uint16_t PROGMEM keymaps[][MATRIX_ROWS][MATRIX_COLS] = {
 // Claude Code attention alert via Raw HID
 // ---------------------------------------------------------------------------
 // The host sends a 32-byte Raw HID packet with data[0] == 0x01 to start a
-// rainbow-blinking alert.  The keyboard blinks for ALERT_BLINKS cycles then
-// restores the previous RGB state automatically.
+// blinking alert; data[1] picks the colours (0 done: blue/orange, 1 blocked:
+// red/yellow, 2 offline: purple/cyan; unknown values fall back to done).
+// The keyboard blinks for ALERT_BLINKS cycles then restores the previous RGB
+// state automatically.
 // ---------------------------------------------------------------------------
 #ifdef RAW_ENABLE
 
@@ -86,8 +88,16 @@ const uint16_t PROGMEM keymaps[][MATRIX_ROWS][MATRIX_COLS] = {
 
 static bool     alert_active = false;
 static uint8_t  alert_count  = 0;
-static bool     alert_phase  = false;   // false=blue, true=orange
+static bool     alert_phase  = false;   // false=first hue, true=second hue
 static uint32_t alert_timer  = 0;
+
+// Hue pairs per alert kind (data[1]).
+static const uint8_t alert_hues[][2] = {
+    {170, 21},   // 0 done: blue / orange
+    {0, 43},     // 1 blocked: red / yellow
+    {191, 128},  // 2 offline: purple / cyan
+};
+static uint8_t alert_kind = 0;
 
 // Saved RGB state to restore after the alert.
 static bool    saved_enabled = false;
@@ -110,10 +120,11 @@ void raw_hid_receive(uint8_t *data, uint8_t length) {
         alert_count  = ALERT_BLINKS;
         alert_phase  = false;
         alert_timer  = timer_read32();
+        alert_kind   = data[1] < ARRAY_SIZE(alert_hues) ? data[1] : 0;
 
         rgblight_enable_noeeprom();
         rgblight_mode_noeeprom(RGBLIGHT_MODE_STATIC_LIGHT);
-        rgblight_sethsv_noeeprom(170, 255, 200);  // start blue
+        rgblight_sethsv_noeeprom(alert_hues[alert_kind][0], 255, 200);
     }
 
     // Always acknowledge.
@@ -129,7 +140,7 @@ void housekeeping_task_user(void) {
     alert_timer = timer_read32();
 
     alert_phase = !alert_phase;
-    rgblight_sethsv_noeeprom(alert_phase ? 21 : 170, 255, 200);  // orange / blue
+    rgblight_sethsv_noeeprom(alert_hues[alert_kind][alert_phase], 255, 200);
 
     if (--alert_count == 0) {
         alert_active = false;

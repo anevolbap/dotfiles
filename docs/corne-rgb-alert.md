@@ -220,6 +220,12 @@ event fires after every response. Add this to `~/.claude/settings.json`:
         "matcher": "",
         "hooks": [{ "type": "command", "command": "$HOME/.local/bin/corne-rgb-alert" }]
       }
+    ],
+    "StopFailure": [
+      {
+        "matcher": "",
+        "hooks": [{ "type": "command", "command": "$HOME/.local/bin/corne-rgb-alert" }]
+      }
     ]
   }
 }
@@ -233,9 +239,39 @@ easy to miss when setting up for the first time.
 
 ---
 
+## Alert kinds: done, blocked, offline
+
+The code above blinks the same way for every event, so "finished" and
+"waiting on a permission prompt" look the same. The current version tells
+three states apart with the second byte of the packet:
+
+| `data[1]` | Kind    | Hook event                                                       | Colours        |
+|-----------|---------|------------------------------------------------------------------|----------------|
+| 0         | done    | `Stop`, and `Notification` of any other type (`idle_prompt`, ...)  | blue / orange  |
+| 1         | blocked | `Notification` with `notification_type` `permission_prompt` or `elicitation_dialog` | red / yellow |
+| 2         | offline | `StopFailure` (the turn failed, for example the API was unreachable) | purple / cyan |
+
+The host script reads the hook JSON on stdin to pick the kind. In the
+firmware, `alert_hues[kind]` holds the hue pair and an unknown kind falls back
+to 0. Both sides stay compatible: old firmware ignores byte 1 and blinks blue
+and orange for every kind, and an old host script sends 0.
+
+Headless runs stay quiet. With `CLAUDE_QUIET` set, the script exits before it
+touches the keyboard. `pr-shepherd` sets it for its unattended `claude -p`
+runs, since those load the same user hooks and would otherwise blink as if a
+session were waiting on you. `doctorlib.ask_agent` (the `--agent` mode of the
+doctor scripts) does not set it: you wait at the terminal for those.
+
+To flash the new colours: `qmk flash -kb crkbd/rev1 -km anevolbap -bl dfu`,
+once per half.
+
+---
+
 ## Result
 
 After flashing both keyboard halves and restarting Claude Code, the keyboard
-alternates blue and orange for 4 seconds on every response.
+blinks for 4 seconds when a session needs you: blue and orange when it is done,
+red and yellow when it waits on a permission prompt or a question, purple and
+cyan when the turn failed to reach the API.
 
 Source: `crkbd_layout/` (firmware) and `~/.local/bin/corne-rgb-alert` (host script).
