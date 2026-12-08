@@ -94,6 +94,10 @@ They join the agenda files, and the Work agenda command reads only these.")
   ;; Logging
   (org-log-done 'time)
   (org-log-into-drawer "HISTORY")
+  ;; A repeating entry marked DONE goes back to TODO. Without this it goes
+  ;; back to the first keyword of the file's #+TODO line, which may be a
+  ;; backlog state.
+  (org-todo-repeat-to-state "TODO")
 
   ;; Clocking: C-c C-x C-i on an entry, or I in the agenda. A running clock
   ;; and the clock history survive a restart. After 15 idle minutes org asks
