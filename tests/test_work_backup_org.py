@@ -27,7 +27,7 @@ def run(org, result):
 def entry(text):
     """The backup entry, from its heading to the next heading."""
     lines = text.split("\n")
-    start = next(i for i, x in enumerate(lines) if x.endswith(" Work backup"))
+    start = next(i for i, x in enumerate(lines) if x.startswith("*") and " Work backup" in x)
     end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("*")), len(lines))
     return lines[start:end]
 
@@ -41,7 +41,7 @@ def test_success_creates_entry_under_inbox_scheduled_in_two_days(tmp_path):
     org.write_text(WORK)
     text = run(org, "success")
     lines = text.split("\n")
-    assert lines.index("** TODO Work backup") == lines.index("** TODO Something else") + 1
+    assert lines.index("** TODO Work backup :maintenance:") == lines.index("** TODO Something else") + 1
     e = entry(text)
     assert e[1] == scheduled(date.today() + timedelta(days=2))
     assert ":WORK_BACKUP: status" in e
@@ -83,7 +83,7 @@ def test_refiled_entry_keeps_its_level_and_place(tmp_path):
     org = tmp_path / "work.org"
     org.write_text(WORK)
     run(org, "success")
-    text = org.read_text().replace("** TODO Work backup", "*** TODO Work backup")
+    text = org.read_text().replace("** TODO Work backup :maintenance:", "*** TODO Work backup :maintenance:")
     text = text.replace("* Projects\n", "") + "* Projects\n** Admin\n"
     moved = text.replace(
         "\n".join(entry(text)) + "\n", ""
@@ -91,7 +91,7 @@ def test_refiled_entry_keeps_its_level_and_place(tmp_path):
     org.write_text(moved)
     after = run(org, "exit-code")
     assert after.count("Work backup") == 1
-    assert "** Admin\n*** TODO Work backup" in after
+    assert "** Admin\n*** TODO Work backup :maintenance:" in after
 
 
 def test_child_headings_survive_a_run(tmp_path):

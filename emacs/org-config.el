@@ -134,6 +134,8 @@ They join the agenda files, and the Work agenda command reads only these.")
   ;; date and stays hidden until then. For an early reminder, give it a
   ;; DEADLINE with a lead time, e.g. <2026-01-01 +1m -3d>.
   (org-agenda-show-future-repeats nil)
+  ;; Entries tagged :maintenance: show in no view until they are due.
+  (org-agenda-skip-function-global #'ao/agenda-skip-maintenance-until-due)
 
   ;; Custom agenda commands
   (org-agenda-custom-commands
@@ -423,6 +425,16 @@ Returns +1, -1 or nil as `org-agenda-cmp-user-defined' requires."
       (while (re-search-forward "^NEXT:.*$" end t)
         (setq next (match-string-no-properties 0)))
       next)))
+
+(defun ao/agenda-skip-maintenance-until-due ()
+  "Skip entries tagged maintenance while their SCHEDULED date is in the future.
+These entries track jobs that run by themselves, and each run moves the
+date forward. They need attention only when the date is today or past,
+which means a run was missed."
+  (when-let* (((member "maintenance" (org-get-tags nil t)))
+              (time (org-get-scheduled-time (point)))
+              ((> (time-to-days time) (org-today))))
+    (save-excursion (outline-next-heading) (point))))
 
 (defun ao/agenda-skip-unless-next ()
   "Skip agenda entries whose body has no NEXT: line."

@@ -9,7 +9,8 @@ The entry lives under the Inbox of work.org until you refile it; it is found by
 its :WORK_BACKUP: property. After a successful run, SCHEDULED moves to two days
 from today (.+2d) and LAST_REPEAT records the run, as marking it DONE in Emacs
 would. A daily run keeps the date in the future, so the entry shows in the
-agenda only when no backup has succeeded for two days. After a failed run the
+agenda only when no backup has succeeded for two days (the :maintenance: tag
+hides it from future days of the agenda). After a failed run the
 date stays and a NEXT: line with the error puts the entry in the "p" view.
 
 The file is never written while Emacs has unsaved changes in it (the next run
@@ -86,7 +87,7 @@ def last_error():
 
 
 def build(stars, scheduled, last_ok, runs, result, now):
-    lines = [f"{stars} TODO {TITLE}", f"SCHEDULED: <{scheduled:%Y-%m-%d %a} .+2d>", ":PROPERTIES:"]
+    lines = [f"{stars} TODO {TITLE} :maintenance:", f"SCHEDULED: <{scheduled:%Y-%m-%d %a} .+2d>", ":PROPERTIES:"]
     if last_ok:
         lines.append(f":LAST_REPEAT: {last_ok}")
     lines += [MARK, ":END:", ""]
