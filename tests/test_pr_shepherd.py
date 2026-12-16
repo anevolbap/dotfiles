@@ -347,6 +347,14 @@ def test_only_open_entries_with_a_slug_are_polled(env):
     assert "1 PRs checked" in env.run()
 
 
+def test_waiting_entries_are_polled(env):
+    env.org.write_text(env.org.read_text().replace("** ONGOING [[", "** WAITING [[", 1))
+    env.run()
+    env.set_pr(reviews=[("maintainer", "CHANGES_REQUESTED")])
+    assert would_run(env.run()) == [
+        "would run /resume-entry reject-duplicate-dates: 1 new review (CHANGES_REQUESTED)"]
+
+
 def test_no_change_reports_nothing(env):
     env.run()
     assert would_run(env.run()) == []

@@ -5,7 +5,7 @@
     pr-shepherd --run-one SLUG  start one headless run for that entry now
     pr-shepherd --decisions     only handle the ticked decide: and approve: lines
 
-Reads open entries (TODO, ONGOING, PAUSED) that have a :SLUG: and a GitHub
+Reads open entries (TODO, ONGOING, WAITING, PAUSED) that have a :SLUG: and a GitHub
 :PR: in projects.org and work.org. For each PR it fetches over the REST API:
 the state (open, merged, closed), draft, the author, the owner of the head
 repository, the CI result of the head commit, and the reviews and comments by
@@ -261,7 +261,7 @@ HOOKS_MISSING = "guard hooks missing"
 MANIFEST_KEYS = {"push", "replies", "comments", "body", "rerequest", "ready"}
 MAX_TEXT = 60000  # bytes of one text to post
 
-OPEN_RE = re.compile(r"^\*+ (TODO|ONGOING|PAUSED) ")
+OPEN_RE = re.compile(r"^\*+ (TODO|ONGOING|WAITING|PAUSED) ")
 PR_RE = re.compile(r"github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)")
 FAILED = {"failure", "timed_out", "cancelled", "action_required", "error"}
 
