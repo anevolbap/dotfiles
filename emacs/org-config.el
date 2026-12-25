@@ -675,6 +675,21 @@ that fails."
 ;; (run-with-timer 60 (* 6 60 60) #'ao/org-triage-links)
 
 ;; ============================================================================
+;; org-crypt — encrypt the body of headings tagged :crypt: on every save
+;; Usage: org-decrypt-entry (read or edit), then save to encrypt again
+;; ============================================================================
+
+(use-package org-crypt
+  :ensure nil
+  :after org
+  :custom
+  (org-crypt-key "1907F6146D89830D29C730428C7F1826538B9326")
+  (org-tags-exclude-from-inheritance '("crypt"))
+  (org-crypt-disable-auto-save t)
+  :config
+  (org-crypt-use-before-save-magic))
+
+;; ============================================================================
 ;; org-download — drag-and-drop / paste images into org files
 ;; Images are saved alongside the org file and linked automatically.
 ;; Usage: org-download-clipboard  (paste from clipboard)
